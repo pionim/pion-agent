@@ -1,0 +1,8 @@
+name: room
+version: "1.0.0"
+description: 本机 HTTP 文字渠道
+api_version: 1
+provides:
+  channels: [room]
+requires:
+  env: [ROOM_TOKEN]

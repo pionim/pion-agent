@@ -1,0 +1,10 @@
+# 先声明入口和它能登记的项目。
+name: hello
+version: "1.0.0"
+description: 问候与轮次日志
+api_version: 1
+entry: plugin.py
+provides:
+  tools: [hello]
+  commands: [hello]
+  hooks: [turn_end]
