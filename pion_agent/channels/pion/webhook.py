@@ -66,8 +66,11 @@ class WebhookReceiver:
 
     async def _receive(self, request: web.Request) -> web.Response:
         body = await request.read()
-        timestamp = request.headers.get("X-Beacon-Timestamp", "")
-        signature = ",".join(request.headers.getall("X-Beacon-Signature", ()))
+        timestamp_header, signature_header = "X-Pion-Timestamp", "X-Pion-Signature"
+        if timestamp_header not in request.headers and signature_header not in request.headers:
+            timestamp_header, signature_header = "X-Beacon-Timestamp", "X-Beacon-Signature"
+        timestamp = request.headers.get(timestamp_header, "")
+        signature = ",".join(request.headers.getall(signature_header, ()))
         if not verify_signature(self._secret, timestamp, body, signature, now=time.time()):
             return web.Response(status=401)
         try:

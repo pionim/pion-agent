@@ -75,29 +75,41 @@ def envelope(srv):
     }
 
 
-async def post(channel, payload, *, age=0, bad_signature=False):
+async def post(channel, payload, *, age=0, bad_signature=False, brands=("legacy",), overrides=None):
     body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
     timestamp = str(int(time.time()) - age)
     signature = hmac.new(SECRET.encode(), b"v1:" + timestamp.encode() + b":" + body, "sha256")
-    headers = {
-        "X-Beacon-Timestamp": timestamp,
-        "X-Beacon-Signature": "v1=" + ("0" * 64 if bad_signature else signature.hexdigest()),
-        "Content-Type": "application/json",
-    }
-    if isinstance(payload, dict) and "event_id" in payload:
-        headers["X-Beacon-Event-Id"] = payload["event_id"]
+    headers = {"Content-Type": "application/json"}
+    for brand in brands:
+        if brand == "legacy":
+            timestamp_header, signature_header, event_header = (
+                "X-Beacon-Timestamp", "X-Beacon-Signature", "X-Beacon-Event-Id",
+            )
+        else:
+            timestamp_header, signature_header, event_header = (
+                "X-Pion-Timestamp", "X-Pion-Signature", "X-Pion-Event-Id",
+            )
+        headers[timestamp_header] = timestamp
+        headers[signature_header] = "v1=" + (
+            "0" * 64 if bad_signature else signature.hexdigest()
+        )
+        if isinstance(payload, dict) and "event_id" in payload:
+            headers[event_header] = payload["event_id"]
+    headers.update(overrides or {})
+    headers = {name: value for name, value in headers.items() if value is not None}
     async with httpx.AsyncClient(trust_env=False) as http:
         return await http.post(
             f"http://127.0.0.1:{channel._webhook.port}{PATH}", content=body, headers=headers,
         )
 
 
+@pytest.mark.parametrize("brands", [("Pion",), ("legacy",), ("Pion", "legacy")])
 @pytest.mark.parametrize("has_event_id", [True, False])
-async def test_valid_signature_delivers_event(channel, recorder, srv, has_event_id):
+async def test_valid_signature_delivers_event(channel, recorder, srv, has_event_id, brands):
     event = envelope(srv)
     if not has_event_id:
         del event["event_id"]
-    response = await post(channel, event)
+    response = await post(channel, event, brands=brands)
     assert response.status_code == 200
     event_id = "evt_webhook" if has_event_id else f"{srv.bot_id}:7"
     assert recorder.messages == [
@@ -110,6 +122,19 @@ async def test_bad_signature_is_401_and_not_delivered(channel, recorder, srv):
     assert recorder.messages == []
 
 
+@pytest.mark.parametrize("overrides", [
+    {"X-Pion-Signature": "v1=" + "0" * 64},
+    {"X-Pion-Signature": None},
+    {"X-Pion-Timestamp": None},
+    {"X-Pion-Timestamp": ""},
+    {"X-Pion-Signature": ""},
+])
+async def test_invalid_pion_headers_do_not_fall_back(channel, recorder, srv, overrides):
+    response = await post(channel, envelope(srv), brands=("Pion", "legacy"), overrides=overrides)
+    assert response.status_code == 401
+    assert recorder.messages == []
+
+
 async def test_stale_timestamp_is_rejected(channel, recorder, srv):
     assert (await post(channel, envelope(srv), age=301)).status_code == 401
     assert recorder.messages == []
@@ -117,9 +142,10 @@ async def test_stale_timestamp_is_rejected(channel, recorder, srv):
     assert [message.event_id for message in recorder.messages] == ["evt_webhook"]
 
 
-async def test_url_verification_echoes_challenge(channel, recorder):
+@pytest.mark.parametrize("brand", ["Pion", "legacy"])
+async def test_url_verification_echoes_challenge(channel, recorder, brand):
     payload = {"schema": "1", "event_type": "url_verification", "challenge": "原样 + /"}
-    response = await post(channel, payload)
+    response = await post(channel, payload, brands=(brand,))
     assert response.status_code == 200
     assert response.json() == {"challenge": payload["challenge"]}
     assert recorder.messages == []

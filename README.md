@@ -271,6 +271,8 @@ channels:
 
 在该 profile 的 `.env` 设置 `PION_WEBHOOK_SECRET`，使其与Pion IM端的签名密钥一致。启动网关，在Pion IM端配置指向该路径的可达 HTTPS 地址。使用反向代理时，将请求转发到上述本机监听地址，并保留原请求正文和签名请求头。
 
+验签优先使用 `X-Pion-Timestamp` 和 `X-Pion-Signature`。只要收到其中一个新头，就要求两个新头齐全且验签通过。两个新头都缺少时，过渡期仍接受 `X-Beacon-Timestamp` 和 `X-Beacon-Signature`。URL 探测也使用这套规则。
+
 ## 排查
 
 运行 `pion-agent doctor`，查看主目录、配置、模型连通性、启用的渠道、主人状态、工具可用性、护栏模式、OpenAI 兼容入口配置、定时任务、插件加载与钩子故障、MCP 连通性和网关运行状态。
