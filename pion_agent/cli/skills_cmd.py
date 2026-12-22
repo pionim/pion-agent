@@ -5,6 +5,7 @@ import sys
 from dataclasses import replace
 
 from pion_agent.agent import TurnContext
+from pion_agent.cli import prompts
 from pion_agent.config import (
     Config,
     _read_config,
@@ -166,7 +167,7 @@ def _confirm(question: str, yes: bool) -> bool:
     if not sys.stdin.isatty():
         raise UserFacingError("非交互终端无法确认，请明确使用 --yes")
     try:
-        return input(f"{question}[y/N] ").strip().casefold() == "y"
+        return prompts.confirm(question, False, read=input)
     except EOFError:
         return False
 

@@ -15,9 +15,13 @@ pion-agent 通过Pion IM、Telegram、飞书/Lark 或本机终端使用你配置
 curl -fsSL https://agent.pion.im/install.sh | bash
 ```
 
-脚本会依次：检查系统和 git；缺少 uv 时只把 uv 装到用户目录（不改 shell 配置）；用 uv 准备 Python 3.11，不碰系统 Python；把程序克隆到 `~/.pion-agent/src`，在 `~/.pion-agent/venv` 建带 pip 的虚拟环境并安装；自检后把命令链接到 `~/.local/bin/pion-agent`；最后进入 `pion-agent setup` 引导。启用了渠道或 API 入口时，引导结尾会询问是否安装后台服务。全程不使用 sudo。`~/.local/bin` 不在 PATH 中时，脚本会提示该加哪一行。
+脚本会检查系统和 Git，通过 uv 准备 Python 3.11。缺少 uv 时会将它安装到用户目录。脚本把程序克隆到 `~/.pion-agent/src` 并安装到 `~/.pion-agent/venv`。自检通过后，脚本将命令链接到 `~/.local/bin/pion-agent`，再进入[设置向导](#设置向导)。全程不使用 sudo。`~/.local/bin` 不在 PATH 中时，脚本会提示该加哪一行。
 
-没有可交互的终端或设置了 `PION_AGENT_NO_SETUP` 时，脚本只安装，不进入引导，之后手动运行 `pion-agent setup`。引导中途失败或被 Ctrl+C 打断不会回滚安装，脚本会提示运行 `pion-agent setup` 继续。
+终端中会显示步骤进度条。重定向输出或使用 `TERM=dumb` 时，每步显示一行纯文本状态。安装提示按 `LC_ALL`、`LC_MESSAGES`、`LANG` 的顺序选择语言，以第一个非空值为准。以 `zh` 开头时显示中文，其余情况显示英文。
+
+安装和升级的详细输出追加到 `~/.pion-agent/install.log`，每次运行带 UTC 时间戳。指定 `PION_AGENT_INSTALL_DIR` 时，日志位于该目录的 `install.log`。失败时脚本会显示实际日志路径和最后 20 行，命中凭据规则的行会脱敏。安装目录尚未创建时，失败提示会指向临时日志。
+
+没有可交互的终端或设置了 `PION_AGENT_NO_SETUP` 时，安装后可手动运行 `pion-agent setup`。向导中断后可以重新运行该命令，已安装的程序和已选语言会保留。
 
 已有安装时再次运行同一条命令即升级，等同于 `pion-agent update --yes`，并会补上缺失的命令链接。上次安装中途失败、留下了检出但没有可用的虚拟环境时，再次运行会接着安装，不会走升级。`~/.pion-agent/src` 存在但不是 Git 检出时，脚本会报错退出。
 
@@ -28,6 +32,7 @@ curl -fsSL https://agent.pion.im/install.sh | bash
 | `PION_AGENT_INSTALL_DIR` | 安装根目录，必须是绝对路径，默认 `~/.pion-agent`。`src` 与 `venv` 在其下。命令链接始终是 `~/.local/bin/pion-agent` |
 | `PION_AGENT_REPO` | 首次克隆的仓库地址，只影响首次安装。升级始终从程序内置的仓库地址拉取 |
 | `PION_AGENT_NO_SETUP` | 非空时安装后不进入 setup 引导 |
+| `NO_COLOR` | 非空时关闭安装进度状态的颜色 |
 
 例如：`curl -fsSL https://agent.pion.im/install.sh | PION_AGENT_NO_SETUP=1 bash`。
 
@@ -54,9 +59,17 @@ pip install -e .
 pion-agent setup
 ```
 
-按提示填写服务商名称、模型 API 地址、密钥、模型名和上下文窗口。模型 API 地址应包含服务要求的路径前缀，例如 `/v1`。向导会发送一条“你好”来验证设置，然后让你选择Pion IM、Telegram、飞书/Lark 或暂时跳过。可再次运行向导添加渠道。连接Pion IM时，打开向导显示的确认链接，在Pion IM里核对配对码并确认，等待向导完成。配置保存在主目录的 `config.yaml`，密钥保存在权限为 `0600` 的 `.env`。
+### 设置向导
 
-设置完成后，如果已启用Pion IM、Telegram、飞书/Lark 或 OpenAI 兼容入口，向导会提示运行 `pion-agent run`。如果这四项均未启用，向导会提示用 `pion-agent chat` 在本机对话。以后可以再次运行 `pion-agent setup` 连接渠道。
+1. 选择 English 或中文。向导立即保存语言。重跑时，语言预选依次取已保存的值、`PION_AGENT_LANG`（`en` 或 `zh`）、系统 locale，最后回退到英文。一键安装会把安装语言传给向导作为预选。
+2. 在服务商列表中选择「自定义（OpenAI 兼容）」，然后输入服务商名称、模型 API 地址和密钥。地址应包含服务要求的路径前缀，例如 `/v1`。
+3. 从获取的模型列表中选择，或选「手动输入模型名」。列表不可用时，向导会直接询问模型名。交互终端可用方向键和关键词过滤，其他环境使用编号菜单。
+4. 查看向导显示的上下文窗口及其来源。先取模型 API 的有效字段，再查内置表。两者都缺失时，向导才会要求确认，可保留已设置的窗口或默认的 128,000 token，也可输入新的正整数。
+5. 向导发送简短问候来验证模型，然后让你选择 Pion IM、Telegram、飞书/Lark 或暂时跳过。连接 Pion IM 时，打开确认链接，核对配对码并确认。启用渠道或 API 入口后，向导还会询问是否安装后台服务。
+
+确认提示用 `[Y/n]` 或 `[y/N]` 标记默认选项，回车采用大写字母所示的答案。两种界面语言都接受 `y`、`yes`、`n`、`no`，忽略字母大小写。配置保存在主目录的 `config.yaml`，密钥保存在权限为 `0600` 的 `.env`。
+
+启用渠道或 API 入口后，可由向导安装并启动后台服务，也可手动运行 `pion-agent run`。如果暂时跳过渠道并关闭 API 入口，可用 `pion-agent chat` 在本机对话，以后再运行 `pion-agent setup` 连接渠道。
 
 ## 在Pion IM中对话
 

@@ -11,6 +11,7 @@ from pion_agent.console.channel import ConsoleChannel
 from pion_agent.console.service import ConsoleService
 from pion_agent.console.transport import ConsoleServer
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import Lang, t
 from pion_agent.kanban.notifier import Notifier
 from pion_agent.lock import GatewayLock
 
@@ -29,13 +30,11 @@ class RuntimeConsoleService(ConsoleService):
         return await super()._admin(argv)
 
 
-def owner_hint(channel: str) -> str:
-    label = {"pion": "Pion IM", "telegram": "Telegram", "feishu": "飞书/Lark"}.get(channel, channel)
-    return (
-        f"还没有指定主人：在 {label} 里给机器人发一条消息取得配对码，然后运行 "
-        f"pion-agent pairing approve {channel} <配对码> --owner"
-    )
-
+def owner_hint(channel: str, *, lang: Lang = "zh") -> str:
+    label = {
+        "pion": "Pion IM", "telegram": "Telegram", "feishu": "飞书/Lark" if lang == "zh" else "Feishu/Lark",
+    }.get(channel, channel)
+    return t(lang, "setup.owner_hint", channel=label, channel_id=channel)
 
 
 def register(commands) -> None:

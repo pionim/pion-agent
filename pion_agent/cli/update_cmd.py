@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pion_agent
 from pion_agent import REPO_URL, selfupdate, service
+from pion_agent.cli import prompts
 from pion_agent.config import load_config
 from pion_agent.errors import UserFacingError
 from pion_agent.paths import Home
@@ -31,7 +32,7 @@ def _root() -> Path:
 
 def _confirm() -> bool:
     try:
-        return input("应用这些更新？[y/N] ").strip().lower() in {"y", "yes", "是"}
+        return prompts.confirm("应用这些更新？", False, read=input)
     except (EOFError, KeyboardInterrupt):
         return False
 

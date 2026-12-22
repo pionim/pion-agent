@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from sys import platform
 
 from pion_agent import service
+from pion_agent.i18n import Lang, t
 from pion_agent.paths import Home
 
 _ACTIONS = {
@@ -40,16 +41,16 @@ def _run_command(args: Sequence[str], *, timeout: float = 30) -> subprocess.Comp
         return subprocess.CompletedProcess(args, 1, "", f"无法启动 {args[0]} 命令")
 
 
-def install_notes(home: Home, spec: service.ServiceSpec) -> list[str]:
+def install_notes(home: Home, spec: service.ServiceSpec, *, lang: Lang = "zh") -> list[str]:
     if spec.kind == "launchd":
-        notes = [f"日志：{home.logs_dir.absolute() / 'service.log'}"]
+        notes = [t(lang, "setup.service_log", target=home.logs_dir.absolute() / "service.log")]
     else:
-        notes = [f"日志：journalctl --user-unit {spec.unit_path.name}"]
+        notes = [t(lang, "setup.service_log", target=f"journalctl --user-unit {spec.unit_path.name}")]
         user = getpass.getuser()
         linger = _run_command(["loginctl", "show-user", user, "-p", "Linger"], timeout=2)
         if linger.returncode or linger.stdout.strip() != "Linger=yes":
-            notes.append(f"如需在未登录时运行，请自行执行 loginctl enable-linger {user}")
-    notes.append(f"查看状态请运行 pion-agent --profile {home.profile} service status")
+            notes.append(t(lang, "setup.service_linger", user=user))
+    notes.append(t(lang, "setup.service_status", command=f"pion-agent --profile {home.profile} service status"))
     return notes
 
 

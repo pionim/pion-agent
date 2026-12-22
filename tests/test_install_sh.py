@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import pty
+import re
+import select
 import shutil
 import stat
 import subprocess
+import termios
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +22,7 @@ INSTALL_SH = Path(__file__).resolve().parent.parent / "install.sh"
 # macOS 上 /bin/bash 是 3.2，测试要在它下面跑。
 BASH = "/bin/bash" if os.path.exists("/bin/bash") else (shutil.which("bash") or "bash")
 REPO = "file:///fake/repo.git"
-TOOLS = ("mkdir", "ln", "readlink", "env", "sh", "cp", "chmod", "cat", "rm", "ls")
+TOOLS = ("mkdir", "ln", "readlink", "env", "sh", "cp", "chmod", "cat", "rm", "ls", "mktemp", "sed", "tail", "date", "sleep")
 
 UV_STUB = """#!/bin/bash
 echo "$0 $*" >> "$PION_TEST_LOG"
@@ -39,7 +45,7 @@ if [ "$1" = venv ]; then
 echo "$0 $*" >> "$PION_TEST_LOG"
 case "$1" in
   update) echo "update-failure-reason" >&2; exit "${FAKE_UPDATE_RC:-0}" ;;
-  setup) IFS= read -r line; echo "stdin:$line" >> "$PION_TEST_LOG"; exit "${FAKE_SETUP_RC:-0}" ;;
+  setup) IFS= read -r line; printf "stdin:%s\\nlang:%s\\n" "$line" "${PION_AGENT_LANG:-unset}" >> "$PION_TEST_LOG"; exit "${FAKE_SETUP_RC:-0}" ;;
 esac
 INNER
   chmod +x "$venv/bin/python" "$venv/bin/pion-agent"
@@ -49,6 +55,9 @@ fi
 GIT_STUB = """#!/bin/bash
 echo "git $*" >> "$PION_TEST_LOG"
 if [ "$1" = clone ]; then
+  if [ -n "${FAKE_CLONE_DELAY:-}" ]; then sleep "$FAKE_CLONE_DELAY"; fi
+  if [ -n "${FAKE_CLONE_OUTPUT:-}" ]; then printf '%s\\n' "$FAKE_CLONE_OUTPUT"; fi
+  [ "${FAKE_CLONE_RC:-0}" -eq 0 ] || exit "$FAKE_CLONE_RC"
   mkdir -p "${@: -1}/.git"
 fi
 """
@@ -57,6 +66,7 @@ CURL_STUB = """#!/bin/bash
 echo "curl $*" >> "$PION_TEST_LOG"
 cat <<'INNER'
 echo "installer UV_NO_MODIFY_PATH=$UV_NO_MODIFY_PATH" >> "$PION_TEST_LOG"
+echo "bootstrap-marker"
 mkdir -p "$HOME/.local/bin"
 cp "$PION_TEST_UV_SRC" "$HOME/.local/bin/uv"
 chmod +x "$HOME/.local/bin/uv"
@@ -99,6 +109,8 @@ class Env:
             "HOME": str(self.home),
             "PATH": f"{self.stub}:{tools}",
             "SHELL": "/bin/bash",
+            "LANG": "C",
+            "TMPDIR": str(tmp),
             "PION_TEST_LOG": str(self.log),
             "PION_TEST_UV_SRC": str(uv_src),
             "PION_AGENT_REPO": REPO,
@@ -196,7 +208,7 @@ def test_rejects_unsupported_platform(tmp_path):
     e = Env(tmp_path, uname="MINGW64_NT-10.0")
     r = e.install()
     assert r.returncode == 1
-    assert "只支持 macOS 和 Linux" in r.stderr
+    assert "Only macOS and Linux are supported" in r.stderr
     assert e.lines() == []
 
 
@@ -253,7 +265,7 @@ def test_partial_install_resumes(e):
     assert not any(x.startswith("git ") for x in log)
     assert f"{e.stub}/uv venv --seed --python 3.11 {e.root}/venv" in log
     assert (e.root / "venv" / "bin" / "python").exists()
-    assert "不是 Git 检出" not in out(r)
+    assert "is not a Git checkout" not in out(r)
 
 
 def test_partial_with_python_but_no_entrypoint_resumes(e):
@@ -285,7 +297,7 @@ def test_partial_with_junk_venv_dir_resumes(e):
 def test_relative_install_dir_is_refused(e):
     r = e.install(PION_AGENT_INSTALL_DIR="rel/dir")
     assert r.returncode == 1
-    assert "PION_AGENT_INSTALL_DIR 必须是绝对路径" in r.stderr
+    assert "PION_AGENT_INSTALL_DIR must be an absolute path" in r.stderr
     assert e.lines() == []
 
 
@@ -304,6 +316,88 @@ def test_upgrade_failure_is_propagated(e):
     r = e.install(FAKE_UPDATE_RC="3")
     assert r.returncode == 3
     assert "update-failure-reason" in out(r)
+    assert str(e.root / "install.log") in r.stderr
+
+
+def test_command_output_goes_to_log_not_terminal(e):
+    r = e.install(FAKE_CLONE_OUTPUT="clone-marker")
+    assert r.returncode == 0, out(r)
+    log = e.root / "install.log"
+    assert "clone-marker" in log.read_text()
+    assert "clone-marker" not in out(r)
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+def test_failure_shows_log_path_and_tail(e):
+    lines = [f"clone-line-{i:02}" for i in range(1, 31)]
+    log = e.root / "install.log"
+    r = e.install(FAKE_CLONE_RC="3", FAKE_CLONE_OUTPUT="\n".join(lines))
+    assert r.returncode == 1
+    assert str(log) in r.stderr
+    assert "Fix the issue and rerun the same command to continue" in r.stderr
+    assert all(line in r.stderr for line in lines[10:])
+    assert all(line not in r.stderr for line in lines[:10])
+    assert log.read_text().splitlines()[-30:] == lines
+
+
+def test_failure_redacts_secret_lines_before_writing_or_showing_log(e):
+    sensitive = {
+        "Authorization: Bearer fixture-bearer": "fixture-bearer",
+        "token=fixture-token": "fixture-token",
+        "SECRET: fixture-secret": "fixture-secret",
+        "PassWORD=fixture-password": "fixture-password",
+        "API_KEY=fixture-key": "fixture-key",
+        "Cloning https://fixture-user:fixture-credential@example.invalid/repo": "fixture-credential",
+        "Unexpected value sk-fixture1234567890": "sk-fixture1234567890",
+        "Unexpected value ghp_fixture12345678901234567890": "ghp_fixture12345678901234567890",
+    }
+    r = e.install(
+        FAKE_CLONE_RC="2", FAKE_CLONE_OUTPUT="\n".join(sensitive),
+        PION_AGENT_REPO="https://fixture-user:fixture-repo-credential@example.invalid/repo",
+    )
+    assert r.returncode == 1
+    log = (e.root / "install.log").read_text()
+    assert log.splitlines()[-len(sensitive):] == ["***"] * len(sensitive)
+    assert r.stderr.count("***") == len(sensitive)
+    for secret in (*sensitive.values(), "fixture-repo-credential"):
+        assert secret not in log + out(r)
+
+
+def test_log_lines_before_root_exists_are_kept(tmp_path):
+    e = Env(tmp_path, uv=False)
+    r = e.install(FAKE_CLONE_OUTPUT="clone-marker")
+    assert r.returncode == 0, out(r)
+    log = (e.root / "install.log").read_text()
+    assert log.index("bootstrap-marker") < log.index("clone-marker")
+    assert "bootstrap-marker" not in out(r)
+
+
+def test_upgrade_path_logs_update_output(e):
+    e.seed_checkout()
+    e.seed_venv()
+    log = e.root / "install.log"
+    log.write_text("earlier-install\n")
+    r = e.install()
+    assert r.returncode == 0, out(r)
+    assert log.read_text().startswith("earlier-install\n=== ")
+    assert log.read_text().endswith("\nupdate-failure-reason\n")
+    assert "update-failure-reason" not in out(r)
+
+
+def test_unwritable_log_dir_gives_readable_error(e):
+    e.root.mkdir(mode=0o500)
+    if os.geteuid() == 0:
+        # root can write to a read-only directory. Block the log path explicitly.
+        (e.root / "install.log").mkdir()
+    try:
+        r = e.install(TMPDIR=str(e.tmp))
+    finally:
+        e.root.chmod(0o700)
+    assert r.returncode == 1
+    assert "Cannot write the install log" in r.stderr
+    assert str(e.root / "install.log") in r.stderr
+    (temporary_log,) = e.tmp.glob("pion-agent-install.*")
+    assert str(temporary_log) in r.stderr
 
 
 def test_upgrade_restores_missing_link(e):
@@ -314,7 +408,7 @@ def test_upgrade_restores_missing_link(e):
     assert e.lines() == [f"{e.root}/venv/bin/pion-agent update --yes"]
     link = e.home / ".local" / "bin" / "pion-agent"
     assert os.readlink(link) == f"{e.root}/venv/bin/pion-agent"
-    assert "不在 PATH 中" in r.stdout
+    assert "is not in PATH" in r.stdout
 
 
 def test_upgrade_failure_still_links(e):
@@ -337,7 +431,7 @@ def test_foreign_dir_is_refused(e):
     (e.root / "src").mkdir(parents=True)
     r = e.install()
     assert r.returncode == 1
-    assert "不是 Git 检出" in r.stderr
+    assert "is not a Git checkout" in r.stderr
     assert e.lines() == []
 
 
@@ -348,7 +442,7 @@ def test_existing_link_not_overwritten(e):
     r = e.install()
     assert r.returncode == 0, out(r)
     assert link.read_text() == "mine" and not link.is_symlink()
-    assert "没有覆盖" in out(r)
+    assert "was left in place" in out(r)
 
 
 def test_path_hint_when_bindir_not_on_path(e):
@@ -368,7 +462,7 @@ def test_no_path_hint_when_bindir_on_path(e):
 def test_no_setup_without_tty(e):
     r = e.install()
     assert r.returncode == 0, out(r)
-    assert "尚未配置" in out(r)
+    assert "Configuration is still pending" in out(r)
     assert not any(x.endswith(" setup") for x in e.lines())
 
 
@@ -376,7 +470,7 @@ def test_no_setup_env_skips(e):
     e.make_tty()
     r = e.install(PION_AGENT_NO_SETUP="1")
     assert r.returncode == 0, out(r)
-    assert "尚未配置" in out(r)
+    assert "Configuration is still pending" in out(r)
     assert not any(x.endswith(" setup") for x in e.lines())
 
 
@@ -384,11 +478,12 @@ def test_runs_setup_with_tty(e):
     e.make_tty().write_text("tty-marker\n")
     r = e.install()
     assert r.returncode == 0, out(r)
-    assert e.lines()[-2:] == [
+    assert e.lines()[-3:] == [
         f"{e.root}/venv/bin/pion-agent setup",
         "stdin:tty-marker",
+        "lang:en",
     ]
-    assert "尚未配置" not in out(r)
+    assert "Configuration is still pending" not in out(r)
 
 
 def test_setup_failure_keeps_install_and_hints(e):
@@ -397,16 +492,16 @@ def test_setup_failure_keeps_install_and_hints(e):
     assert r.returncode == 130
     assert (e.root / "venv" / "bin" / "python").exists()
     assert (e.home / ".local" / "bin" / "pion-agent").is_symlink()
-    assert "请运行 pion-agent setup" in out(r)
-    assert r.stdout.rstrip().endswith("export PATH=\"$HOME/.local/bin:$PATH\"    # 写入 ~/.bashrc")
-    assert r.stdout.count("不在 PATH 中") == 1
+    assert "Run pion-agent setup" in out(r)
+    assert r.stdout.rstrip().endswith("export PATH=\"$HOME/.local/bin:$PATH\"    # add to ~/.bashrc")
+    assert r.stdout.count("is not in PATH") == 1
 
 
 def test_path_hint_is_last_output_without_setup(e):
     r = e.install()
     assert r.returncode == 0, out(r)
-    assert r.stdout.index("尚未配置") < r.stdout.index("不在 PATH 中")
-    assert r.stdout.count("不在 PATH 中") == 1
+    assert r.stdout.index("Configuration is still pending") < r.stdout.index("is not in PATH")
+    assert r.stdout.count("is not in PATH") == 1
 
 
 def test_install_dir_with_spaces(e):
@@ -425,7 +520,7 @@ def test_warns_about_other_install_on_path(e):
     _write_exe(other / "pion-agent", "#!/bin/bash\n")
     r = e.install(PATH=f"{e.env['PATH']}:{other}")
     assert r.returncode == 0, out(r)
-    assert "共用同一套 profile" in out(r)
+    assert "both installations use the same profiles" in out(r)
     assert (e.root / "venv" / "bin" / "python").exists()
 
 
@@ -456,3 +551,126 @@ def test_syntax_ok_under_bash():
         [BASH, "-n", str(INSTALL_SH)], check=False, capture_output=True, text=True
     )
     assert r.returncode == 0, r.stderr
+
+
+def run_tty(e: Env, *, redirect_stdout: bool = False, **extra: str) -> tuple[int, bytes]:
+    master, slave = pty.openpty()
+    attrs = termios.tcgetattr(slave)
+    attrs[1] &= ~termios.ONLCR
+    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+    with subprocess.Popen(
+        [BASH, str(INSTALL_SH)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if redirect_stdout else slave,
+        stderr=slave,
+        env={**e.env, "TERM": "xterm", "FAKE_CLONE_DELAY": "0.35", **extra},
+        cwd=e.tmp,
+    ) as process:
+        os.close(slave)
+        try:
+            deadline = time.monotonic() + 30
+            output = bytearray()
+            while time.monotonic() < deadline:
+                if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    break
+                if not chunk:
+                    break
+                output.extend(chunk)
+            stdout, _ = process.communicate(timeout=5)
+            return process.returncode, bytes(output) + (stdout or b"")
+        finally:
+            os.close(master)
+            if process.poll() is None:
+                process.kill()
+
+
+@pytest.mark.parametrize(("locale_env", "lang"), [
+    ({"LANG": "zh_CN.UTF-8"}, "zh"),
+    ({"LANG": "en_US.UTF-8"}, "en"),
+    ({"LANG": "C"}, "en"),
+    ({}, "en"),
+    ({"LANG": "zh_CN.UTF-8", "LC_ALL": "en_US"}, "en"),
+    ({"LANG": "ZH_CN.UTF-8", "LC_ALL": ""}, "zh"),
+    ({"LANG": "en_US.UTF-8", "LC_MESSAGES": "zh_CN.UTF-8"}, "zh"),
+])
+def test_locale_detection(e, locale_env, lang):
+    e.env.pop("LANG")
+    r = e.install(**locale_env)
+    assert r.returncode == 0, out(r)
+    expected = "[1/6] 检查环境… 完成" if lang == "zh" else "[1/6] Checking environment... done"
+    assert expected in r.stdout
+
+
+def test_non_tty_output_is_plain(e):
+    r = e.install(TERM="xterm", LANG="en_US.UTF-8")
+    assert r.returncode == 0, out(r)
+    steps = [line for line in r.stdout.splitlines() if re.match(r"\[\d/6\]", line)]
+    assert len(steps) == 6
+    assert all(line.endswith(" done") for line in steps)
+    assert "\r" not in out(r) and "\x1b" not in out(r)
+
+
+def test_non_tty_failure_is_plain_and_shows_failed_step(e):
+    r = e.install(TERM="xterm", FAKE_CLONE_RC="3", FAKE_CLONE_OUTPUT="\x1b[31mclone-error\x1b[0m\r")
+    assert r.returncode == 1
+    assert "[3/6] Getting source code... failed" in r.stderr
+    assert "clone-error" in r.stderr
+    assert "\r" not in out(r) and "\x1b" not in out(r)
+
+
+def test_tty_progress_uses_carriage_return(e):
+    rc, output = run_tty(e, LANG="en_US.UTF-8")
+    assert rc == 0, output
+    assert b"\r\x1b[K" in output
+    assert b"[##########] 6/6" in output
+    assert b"\x1b[32m" in output
+    assert "✓".encode() in output
+
+
+@pytest.mark.parametrize("redirect_stdout", [False, True])
+def test_tty_degrades_when_dumb_or_stdout_redirected(e, redirect_stdout):
+    mode = {"TERM": "xterm" if redirect_stdout else "dumb"}
+    rc, output = run_tty(e, redirect_stdout=redirect_stdout, **mode)
+    assert rc == 0, output
+    assert b"\r" not in output and b"\x1b" not in output
+    assert b"[6/6] Configuration wizard... done" in output
+
+
+def test_no_color_env(e):
+    rc, output = run_tty(e, NO_COLOR="1", LANG="en_US.UTF-8")
+    assert rc == 0, output
+    assert b"\r\x1b[K" in output
+    assert b"\x1b[3" not in output
+
+
+def test_ascii_spinner_in_non_utf8_locale(e):
+    rc, output = run_tty(e, LANG="C")
+    assert rc == 0, output
+    assert output.isascii()
+    assert b"OK" in output
+    assert re.search(rb"[|/\\-] \[3/6\].* [0-9]+s", output)
+
+
+@pytest.mark.parametrize(("locale_name", "language"), [("C", "en"), ("zh_CN.UTF-8", "zh")])
+def test_setup_receives_lang(e, locale_name, language):
+    e.make_tty().write_text("fixture\n")
+    r = e.install(LANG=locale_name, PION_AGENT_LANG="wrong")
+    assert r.returncode == 0, out(r)
+    assert e.lines()[-1] == f"lang:{language}"
+
+
+def test_install_log_has_timestamped_header_for_each_run(e):
+    assert e.install().returncode == 0
+    assert e.install().returncode == 0
+    headers = re.findall(
+        r"^=== (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z) pion-agent install \(pid \d+\) ===$",
+        (e.root / "install.log").read_text(),
+        flags=re.MULTILINE,
+    )
+    assert len(headers) == 2

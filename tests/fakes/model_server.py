@@ -143,6 +143,8 @@ class FakeModelServer:
     def __init__(self):
         self.requests: list[dict] = []
         self._steps: deque[Step] = deque()
+        self.model_list_requests: list[dict[str, str]] = []
+        self._model_list_steps: deque[Step] = deque()
         self.media_requests: dict[str, list[dict]] = {
             purpose: [] for purpose in ("image", "transcription", "speech")
         }
@@ -152,6 +154,22 @@ class FakeModelServer:
 
     def script(self, *steps):
         self._steps.extend(steps)
+
+    def script_models(self, body, *, status=200, delay=0, headers=None):
+        async def step(request, payload):
+            if delay:
+                await asyncio.sleep(delay)
+            if isinstance(body, bytes):
+                return web.Response(body=body, status=status, headers=headers)
+            return web.json_response(body, status=status, headers=headers)
+
+        self._model_list_steps.append(step)
+
+    async def _list_models(self, request):
+        self.model_list_requests.append(dict(request.headers))
+        if not self._model_list_steps:
+            raise web.HTTPBadRequest(text="假模型服务没有剩余的模型列表应答步骤")
+        return await self._model_list_steps.popleft()(request, {})
 
     def script_media(self, purpose, body, *, delay=0, status=200):
         async def step(request, payload):
@@ -199,6 +217,7 @@ class FakeModelServer:
 
     async def __aenter__(self):
         app = web.Application()
+        app.router.add_get("/v1/models", self._list_models)
         app.router.add_post("/v1/chat/completions", self._complete)
         app.router.add_post("/v1/images/generations", self._image)
         app.router.add_post("/v1/audio/transcriptions", self._transcription)

@@ -40,7 +40,7 @@ def test_install_approval_and_audit(cli, monkeypatch, capsys, answer, tty, code,
     for item in ("https://***@example.invalid/repo.git", "a" * 40, "run.sh", "sudo", "2", "字节"):
         assert item in out
     assert "secret" not in out + err
-    assert ("安装这个技能？[y/N]" in out) == tty
+    assert ("安装这个技能？ [y/N]" in out) == tty
     if not tty:
         assert "--yes" in err
     assert (home.skills_dir / "demo" / "SKILL.md").is_file() == installed

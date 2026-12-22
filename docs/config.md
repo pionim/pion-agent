@@ -2,6 +2,8 @@
 
 每个 profile 从主目录读取 UTF-8 的 `config.yaml` 和 `.env`。没有配置文件时使用下列默认值。表中「未设」表示省略该项，必填项只在其所属条目存在时要求提供。用 `<名字>` 表示自行命名的映射键；群键的格式为 `渠道:会话 ID`。时间单位为秒，除表中另有说明。用引号保护字符串 `"on"`、`"off"` 和数字形式的 ID，避免 YAML 转换类型。
 
+`pion-agent setup` 确认语言后会立即写入 `language`。该字段仅供设置向导使用。省略时，预选项取有效的 `PION_AGENT_LANG`，否则依次查看 `LC_ALL`、`LC_MESSAGES` 和 `LANG` 的第一个非空值。locale 以 `zh` 开头时预选中文，其余情况预选英文。
+
 未识别的配置键会被忽略，运行 `pion-agent doctor` 或用 `pion-agent run` 启动时会逐条提醒。MCP 服务器设置中已有严格校验的未知键仍会报错。
 
 ## 模型、会话与权限
@@ -42,6 +44,7 @@
 | `compression.threshold` | 数值 0.3–0.95 | 0.75 | 触发压缩的窗口占比 |
 | `compression.tail_ratio` | 数值 0.05–0.5 | 0.2 | 压缩时保留尾部的窗口占比 |
 | `timezone` | IANA 时区名 | 系统时区 | 时间解释使用的时区 |
+| `language` | `en` / `zh` | 未设 | setup 向导的语言偏好，分别表示英语和中文 |
 ## 渠道
 | 键 | 类型 | 默认值 | 用途 |
 | --- | --- | --- | --- |
@@ -168,6 +171,7 @@ approvals: {mode: 'off', timeout_seconds: 120, always_allow: [example-rule]}
 memory: {memory_char_limit: 3000, user_char_limit: 1600}
 compression: {enabled: false, threshold: 0.8, tail_ratio: 0.25}
 timezone: Asia/Shanghai
+language: zh
 channels:
   pion: {enabled: false, mode: webhook, webhook: {host: 127.0.0.1, port: 9644, path: /hooks/pion}, allow_users: [sample-user], allow_groups: [sample-group]}
   telegram: {enabled: false, mode: webhook, api_base: 'https://example.com', webhook: {host: 127.0.0.1, port: 9645, path: /hooks/telegram, public_url: 'https://example.com/hooks/telegram'}, allow_users: [sample-user], allow_groups: [sample-group]}

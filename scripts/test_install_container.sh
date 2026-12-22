@@ -25,7 +25,7 @@ trap 'rm -rf "$tmp"' EXIT
 printf '== 生成临时裸仓库（main = 当前 HEAD）==\n'
 git -C "$repo" rev-parse --verify HEAD >/dev/null 2>&1 || fail "当前目录不是有提交的 git 仓库。"
 git init --bare -q "$tmp/repo.git"
-git -C "$repo" push -q "$tmp/repo.git" HEAD:refs/heads/main
+git -C "$tmp/repo.git" fetch -q "$repo" HEAD:refs/heads/main
 git -C "$tmp/repo.git" symbolic-ref HEAD refs/heads/main
 cp "$repo/install.sh" "$tmp/install.sh"
 
@@ -50,7 +50,7 @@ cp -r /src.git /home/tester/repo.git
 chown -R tester:tester /home/tester/repo.git
 su tester -c "bash -s" <<"INNER"
 set -euo pipefail
-export PION_AGENT_REPO=/home/tester/repo.git PION_AGENT_NO_SETUP=1
+export PION_AGENT_REPO=/home/tester/repo.git PION_AGENT_NO_SETUP=1 LC_ALL=C
 cd "$HOME"
 
 echo "---- 第一次运行 ----"
@@ -64,16 +64,20 @@ echo "---- 第二次运行（走升级路径）----"
 rc=0
 bash /src/install.sh >"$HOME/second.log" 2>&1 || rc=$?
 cat "$HOME/second.log"
-grep -q "检测到已有安装，正在升级" "$HOME/second.log" \
+grep -Fq "[2/2] Existing installation detected. Upgrading..." "$HOME/second.log" \
   || { echo "错误：第二次运行没有走升级路径" >&2; exit 1; }
+install_log="$HOME/.pion-agent/install.log"
+[ "$(grep -c "^=== .* pion-agent install" "$install_log")" -eq 2 ] \
+  || { echo "错误：安装日志缺少两次运行的时间戳" >&2; exit 1; }
 # update 只从程序内置的正式仓库地址拉取，结果取决于该仓库 main 与被测提交的关系：
 # 一致或可快进时成功；仓库为空、不可达或被测提交不在其历史中时失败。
 # 两种结果都接受，但必须如实传回：成功要有结果行，失败要有 update 的报错。
 if [ "$rc" -eq 0 ]; then
-  grep -Eq "已是最新|已更新到" "$HOME/second.log" \
+  grep -Eq "已是最新|已更新到" "$install_log" \
     || { echo "错误：第二次运行成功但没有看到 update 的结果" >&2; exit 1; }
 else
-  grep -Eq "fatal:|无法快进更新|失败：" "$HOME/second.log" \
+  grep -Fq "Install log: $install_log" "$HOME/second.log" \
+    && grep -Eq "fatal:|无法快进更新|失败：" "$HOME/second.log" \
     || { echo "错误：第二次运行失败但没有看到 update 的报错" >&2; exit 1; }
 fi
 echo "第二次运行断言通过（退出码 $rc）"

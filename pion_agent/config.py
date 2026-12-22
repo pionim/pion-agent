@@ -16,6 +16,7 @@ import yaml
 
 from pion_agent.apikeys import redactable_values
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import Lang
 from pion_agent.mcp.config import (
     McpServerConfig,
     parse_mcp_servers,
@@ -197,6 +198,7 @@ class Config:
     kanban_subscribe_mode: Literal["notify", "wake", "both"] = "notify"
     kanban_notify_interval: int = 10
     unknown_keys: tuple[str, ...] = field(default=(), repr=False)
+    language: Lang | None = None
 
 
 # 与解析器同步，由配置参考中的完整示例校验。None 键表示用户自定义的名字。
@@ -249,6 +251,7 @@ _CONFIG_KEYS = {
     "compression": dict.fromkeys(("enabled", "threshold", "tail_ratio")),
     "cron": dict.fromkeys(("enabled", "tick_seconds", "max_parallel", "max_jobs")),
     "timezone": None,
+    "language": None,
     "delegation": dict.fromkeys(("max_concurrent", "max_iterations", "timeout")),
     "code_execution": dict.fromkeys(("timeout", "max_tool_calls", "max_output_chars")),
     "hooks": {"timeout": None},
@@ -609,6 +612,9 @@ def load_config(home: Home) -> Config:
     timezone = _optional_string(raw.get("timezone"), "timezone")
     if timezone is not None:
         _configured_timezone(timezone)
+    language = raw.get("language")
+    if "language" in raw and language not in ("en", "zh"):
+        raise UserFacingError("language 必须是 en 或 zh")
     compression_enabled = compression.get("enabled", True)
     if compression_enabled in ("on", "off"):
         compression_enabled = compression_enabled == "on"
@@ -732,6 +738,7 @@ def load_config(home: Home) -> Config:
             compression.get("tail_ratio", 0.2), "compression.tail_ratio", 0.05, 0.5,
         ),
         timezone=timezone,
+        language=language,
         cron_enabled=_boolean(cron.get("enabled", True), "cron.enabled"),
         cron_tick_seconds=_positive_int(cron.get("tick_seconds", 30), "cron.tick_seconds"),
         cron_max_parallel=_positive_int(cron.get("max_parallel", 3), "cron.max_parallel"),

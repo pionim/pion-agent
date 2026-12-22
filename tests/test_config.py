@@ -14,6 +14,22 @@ def api():
     return config
 
 
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_config_language(api, home, language):
+    assert api.load_config(home).language is None
+    home.config_file.write_text(f"language: {language}\n", encoding="utf-8")
+    config = api.load_config(home)
+    assert config.language == language
+    assert "language" not in config.unknown_keys
+
+
+@pytest.mark.parametrize("value", ["fr", "true", "[]", "null"])
+def test_config_rejects_invalid_language(api, home, value):
+    home.config_file.write_text(f"language: {value}\n", encoding="utf-8")
+    with pytest.raises(UserFacingError, match="language"):
+        api.load_config(home)
+
+
 @pytest.fixture
 def full_file(home):
     home.config_file.write_text(

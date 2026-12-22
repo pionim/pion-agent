@@ -30,6 +30,7 @@ from pion_agent.channels.telegram.client import TelegramClient, TelegramError
 from pion_agent.channels.telegram.format import split_text, to_html
 from pion_agent.config import TelegramChannelConfig
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import Lang, t
 from pion_agent.paths import Home
 
 _logger = logging.getLogger(__name__)
@@ -37,19 +38,19 @@ _MISSING_WEBHOOK_SECRET = "Telegram 渠道缺少 TELEGRAM_WEBHOOK_SECRET，请�
 _SECRET_HEADER = "X-Telegram-Bot-Api-Secret-Token"
 
 
-def group_usage(bot: dict) -> str:
+def group_usage(bot: dict, *, lang: Lang = "zh") -> str:
     """群里怎么和机器人互动。隐私模式开着时普通 @ 不会投递给机器人。"""
-    name = bot.get("username", "机器人用户名")
-    return (f"在群里发 /help@{name} 取得群配对码；获批后回复机器人的消息"
-            f"或使用 /命令@{name} 与它对话。")
+    name = bot.get("username", t(lang, "setup.telegram_username"))
+    return t(lang, "setup.telegram_group", name=name)
 
 
-def privacy_warning(bot: dict) -> str | None:
+def privacy_warning(bot: dict, *, lang: Lang = "zh") -> str | None:
     if bot.get("can_read_all_group_messages"):
         return None
-    name = bot.get("username", "机器人用户名")
-    return (f"隐私模式已开启，群里普通的 @ 消息收不到，请用 /help@{name} 或回复机器人的消息。"
-            "要直接 @ 提问，在 BotFather 用 /setprivacy 关闭隐私模式，再把机器人移出群后重新拉进来。")
+    name = bot.get("username", t(lang, "setup.telegram_username"))
+    return t(lang, "setup.telegram_privacy", name=name)
+
+
 _UPDATE_RETENTION = 24 * 60 * 60
 _GROUPS = ("group", "supergroup")
 
