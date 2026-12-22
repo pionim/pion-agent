@@ -152,11 +152,9 @@ MESSAGES: dict[str, dict[Lang, str]] = {
         "zh": '如需在未登录时运行，请自行执行 loginctl enable-linger {user}',
     },
     "setup.service_status": {"en": 'To check status, run {command}', "zh": '查看状态请运行 {command}'},
-    "setup.channel": {
-        "en": 'Which channel would you like to connect? 1. Pion IM (default) 2. Telegram 3. Feishu/Lark 4. Skip for now',
-        "zh": '要连接哪个渠道？1. Pion IM（缺省） 2. Telegram 3. 飞书/Lark 4. 先不连接',
-    },
-    "setup.channel_invalid": {"en": 'Choose 1, 2, 3, or 4', "zh": '请选择 1、2、3 或 4'},
+    "setup.channel": {"en": 'Which channel would you like to connect?', "zh": '要连接哪个渠道？'},
+    "setup.channel_feishu": {"en": 'Feishu/Lark', "zh": '飞书/Lark'},
+    "setup.channel_skip": {"en": 'Skip for now', "zh": '先不连接'},
     "setup.next_run": {"en": 'Next, run pion-agent run.', "zh": '下一步运行 pion-agent run。'},
     "setup.next_chat": {
         "en": 'Next, run pion-agent chat to chat locally. Run pion-agent setup again whenever you want to connect a channel.',

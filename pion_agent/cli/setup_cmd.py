@@ -414,19 +414,20 @@ async def run_setup(
 ) -> int:
     lang = await _setup_language(runtime, io)
     model = await _setup_model(runtime, io, lang)
-    choice = io.ask(
-        t(lang, "setup.channel"), default="1",
-    ).strip().lower()
-    if choice in ("2", "3"):
-        connect = _setup_telegram if choice == "2" else _setup_feishu
+    choice = io.select(
+        t(lang, "setup.channel"),
+        [("pion", "Pion IM"), ("telegram", "Telegram"),
+         ("feishu", t(lang, "setup.channel_feishu")), ("skip", t(lang, "setup.channel_skip"))],
+        default="pion",
+    )
+    if choice in ("telegram", "feishu"):
+        connect = _setup_telegram if choice == "telegram" else _setup_feishu
         if not await connect(runtime, io, lang):
             return 0
-    elif choice not in ("1", "4"):
-        raise UserFacingError(t(lang, "setup.channel_invalid"))
 
     if model is not None:
         _save_model(runtime, *model)
-    if choice == "1":
+    if choice == "pion":
         await _setup_pion(runtime, io, lang)
     await _setup_transcription(runtime, io, lang)
     _setup_api(runtime, io, lang)

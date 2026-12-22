@@ -81,7 +81,7 @@ def answers(model):
 
 async def test_setup_writes_provider_model_and_secret(home, model):
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model), "4", "")
+    io = ScriptedIO(*answers(model), "skip", "")
     await setup(home, io)
     config = load_config(home)
     assert (config.chat.provider, config.chat.model) == ("test-provider", "test-model")
@@ -99,7 +99,7 @@ async def test_setup_writes_provider_model_and_secret(home, model):
 @pytest.mark.parametrize(("save", "status", "message"), [("y", 401, "密钥"), ("", 503, "HTTP 503")])
 async def test_setup_verifies_model_and_can_save_anyway(home, model, save, status, message):
     model.script(http_error(status))
-    io = ScriptedIO(*answers(model), save, "4", "")
+    io = ScriptedIO(*answers(model), save, "skip", "")
     await setup(home, io)
     assert len(model.requests) == 1
     assert any("仍然保存" in prompt for prompt, _, _ in io.prompts)
@@ -135,7 +135,7 @@ async def test_setup_skips_pion_when_unreachable(home, model):
     model.script(reply("你好"))
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
-        io = ScriptedIO(*answers(model), "1", f"http://127.0.0.1:{unused.getsockname()[1]}", "")
+        io = ScriptedIO(*answers(model), "pion", f"http://127.0.0.1:{unused.getsockname()[1]}", "")
         await setup(home, io)
     assert load_config(home).chat.model == "test-model"
     assert not load_config(home).pion.enabled
@@ -145,14 +145,14 @@ async def test_setup_skips_pion_when_unreachable(home, model):
 @pytest.mark.parametrize("listed", [True, False])
 async def test_setup_rerun_keeps_existing_values(home, model, listed):
     model.script(reply("你好"), reply("你好"))
-    await setup(home, ScriptedIO(*answers(model), "4", ""))
+    await setup(home, ScriptedIO(*answers(model), "skip", ""))
     before = load_config(home)
     before_env = home.env_file.read_text()
     entries = [{"id": "other"}]
     if listed:
         entries.append({"id": "test-model"})
     model.script_models({"data": entries})
-    io = ScriptedIO(*([""] * 7), "4", "")
+    io = ScriptedIO(*([""] * 7), "skip", "")
     await setup(home, io)
     assert load_config(home) == before
     assert home.env_file.read_text() == before_env
@@ -163,9 +163,9 @@ async def test_setup_rerun_keeps_existing_values(home, model, listed):
 
 async def test_setup_rerun_prefers_api_window_to_saved_window(home, model):
     model.script(reply("你好"), reply("你好"))
-    await setup(home, ScriptedIO(*answers(model), "4", ""))
+    await setup(home, ScriptedIO(*answers(model), "skip", ""))
     model.script_models({"data": [{"id": "test-model", "context_length": 8192}]})
-    io = ScriptedIO(*([""] * 6), "4", "")
+    io = ScriptedIO(*([""] * 6), "skip", "")
     await setup(home, io)
     assert "已自动取得上下文窗口：8192 tokens（来源：模型 API）" in io.output
     assert not any("窗口" in prompt for prompt, _, _ in io.prompts)
@@ -174,10 +174,10 @@ async def test_setup_rerun_prefers_api_window_to_saved_window(home, model):
 
 async def test_setup_never_mentions_telemetry_or_accounts(home, model):
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model), "4", "")
+    io = ScriptedIO(*answers(model), "skip", "")
     await setup(home, io)
     text = "\n".join(io.output + [prompt for prompt, _, _ in io.prompts])
-    assert "4. 先不连接" in text
+    assert "要连接哪个渠道？" in text
     for forbidden in ("上报", "遥测", "统计", "注册", "登录", "订阅", "test-key-private"):
         assert forbidden not in text
 
@@ -189,7 +189,7 @@ async def test_setup_telegram_writes_token_and_enables(home, model):
     async with FakeTelegram() as telegram:
         update_config(home, "channels.telegram.api_base", telegram.api_base)
         update_config(home, "channels.pion.enabled", True)
-        io = ScriptedIO(*answers(model), "2", telegram.token, "")
+        io = ScriptedIO(*answers(model), "telegram", telegram.token, "")
         await setup(home, io)
         assert telegram.calls["getMe"] == [{}]
     config = load_config(home)
@@ -207,7 +207,7 @@ async def test_setup_telegram_bad_token_writes_nothing(home, model):
     async with FakeTelegram() as telegram:
         update_config(home, "channels.telegram.api_base", telegram.api_base)
         before = load_config(home).raw
-        io = ScriptedIO(*answers(model), "2", "123456:wrong_secret")
+        io = ScriptedIO(*answers(model), "telegram", "123456:wrong_secret")
         await setup(home, io)
     assert load_config(home).raw == {**before, "language": "zh"}
     assert not home.env_file.exists()
@@ -220,7 +220,7 @@ async def test_setup_feishu_writes_credentials_and_domain(home, model, monkeypat
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "3", "2", feishu.app_id, feishu.app_secret, "")
+        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, "")
         await setup(home, io)
         assert feishu.calls["token"] == [{"app_id": feishu.app_id, "app_secret": feishu.app_secret}]
         assert feishu.calls["bot_info"] == [None]
@@ -244,7 +244,7 @@ async def _feishu_install_flow(home, model, monkeypatch, answer, result):
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "3", "2", feishu.app_id, feishu.app_secret, answer, "")
+        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, answer, "")
         await setup(home, io)
     return io, calls
 
@@ -277,7 +277,7 @@ async def test_setup_feishu_no_checkout_hint_shown_once(home, model, monkeypatch
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "3", "2", feishu.app_id, feishu.app_secret, "y", "")
+        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, "y", "")
         await setup(home, io)
     text = "\n".join(io.output)
     assert "当前不是从 Git 检出安装" in text
@@ -290,7 +290,7 @@ async def test_setup_feishu_sdk_present_no_prompt(home, model, monkeypatch):
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "3", "2", feishu.app_id, feishu.app_secret, "")
+        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, "")
         await setup(home, io)
     assert not any("飞书长连接需要额外组件" in prompt for prompt, *_ in io.prompts)
     assert _INSTALL_HINT not in "\n".join(io.output)
@@ -336,7 +336,7 @@ async def test_setup_feishu_bad_secret_writes_nothing(home, model):
         update_config(home, "channels.feishu.api_base", feishu.base_url)
         set_secret(home, "FEISHU_APP_SECRET", "previous-secret")
         before, before_env = load_config(home).raw, home.env_file.read_bytes()
-        io = ScriptedIO(*answers(model), "3", "", feishu.app_id, "bad-secret")
+        io = ScriptedIO(*answers(model), "feishu", "", feishu.app_id, "bad-secret")
         await setup(home, io)
         assert feishu.calls["token"] == [{"app_id": feishu.app_id, "app_secret": "bad-secret"}]
         assert not feishu.calls["bot_info"]
@@ -348,9 +348,13 @@ async def test_setup_feishu_bad_secret_writes_nothing(home, model):
 
 async def test_setup_skip_channel(home, model):
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model), "4", "")
+    io = ScriptedIO(*answers(model), "skip", "")
     await setup(home, io)
-    assert io.prompts[-2][1] == "1"
+    assert io.selections[-1] == (
+        "要连接哪个渠道？",
+        [("pion", "Pion IM"), ("telegram", "Telegram"), ("feishu", "飞书/Lark"), ("skip", "先不连接")],
+        "pion",
+    )
     config = load_config(home)
     assert config.chat.model == "test-model"
     assert not any(channel.enabled for channel in (config.pion, config.telegram, config.feishu))
@@ -382,7 +386,7 @@ def fake_install_notes(monkeypatch):
 async def test_setup_offers_service_and_installs(home, model):
     model.script(reply("好"))
     installer = FakeInstaller()
-    io = ScriptedIO(*answers(model), "4", "y", "18765", "")
+    io = ScriptedIO(*answers(model), "skip", "y", "18765", "")
     await setup(home, io, install_service=installer)
     assert [h.profile for h in installer.homes] == [home.profile]
     assert ("要安装为后台服务、开机自动运行吗？", True, False) in io.prompts
@@ -395,7 +399,7 @@ async def test_setup_offers_service_and_installs(home, model):
 async def test_setup_service_declined_hints_run(home, model):
     model.script(reply("好"))
     installer = FakeInstaller()
-    io = ScriptedIO(*answers(model), "4", "y", "18765", "n")
+    io = ScriptedIO(*answers(model), "skip", "y", "18765", "n")
     await setup(home, io, install_service=installer)
     assert installer.homes == []
     assert "下一步运行 pion-agent run。" in io.output
@@ -404,7 +408,7 @@ async def test_setup_service_declined_hints_run(home, model):
 async def test_setup_service_failure_falls_back(home, model):
     model.script(reply("好"))
     installer = FakeInstaller(UserFacingError("请先停止前台运行的网关，再安装后台服务"))
-    io = ScriptedIO(*answers(model), "4", "y", "18765", "")
+    io = ScriptedIO(*answers(model), "skip", "y", "18765", "")
     await setup(home, io, install_service=installer)
     assert "后台服务没有安装：请先停止前台运行的网关，再安装后台服务" in io.output
     assert "下一步运行 pion-agent run。" in io.output
@@ -413,7 +417,7 @@ async def test_setup_service_failure_falls_back(home, model):
 async def test_setup_no_channel_does_not_offer_service(home, model):
     model.script(reply("好"))
     installer = FakeInstaller()
-    io = ScriptedIO(*answers(model), "4", "")
+    io = ScriptedIO(*answers(model), "skip", "")
     await setup(home, io, install_service=installer)
     assert installer.homes == []
     assert not any("要安装为后台服务" in prompt for prompt, _, _ in io.prompts)
@@ -423,7 +427,7 @@ async def test_setup_no_channel_does_not_offer_service(home, model):
 async def test_setup_can_enable_api_entry(home, model, enable):
     model.script(reply("好"))
     choices = ("y", "18765") if enable else ("",)
-    io = ScriptedIO(*answers(model), "4", *choices)
+    io = ScriptedIO(*answers(model), "skip", *choices)
     await setup(home, io)
     api = load_config(home).api
     assert ("是否启用 OpenAI 兼容入口", False, False) in io.prompts
@@ -451,7 +455,7 @@ async def test_setup_offers_local_transcription_when_installed(home, model, monk
     monkeypatch.setattr(media_models, "_LOCAL_MODELS", {})
     FakeWhisper.created = []
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model), "4", answer, "")
+    io = ScriptedIO(*answers(model), "skip", answer, "")
     await setup(home, io)
     assert any("本地语音转写" in prompt for prompt, _, _ in io.prompts)
     expected = ModelRef(media_models.LOCAL_TRANSCRIPTION_PROVIDER, "small") if enabled else None
@@ -466,7 +470,7 @@ async def test_setup_telegram_explains_group_privacy_mode(home, model, can_read)
     async with FakeTelegram() as telegram:
         telegram.bot["can_read_all_group_messages"] = can_read
         update_config(home, "channels.telegram.api_base", telegram.api_base)
-        io = ScriptedIO(*answers(model), "2", telegram.token, "")
+        io = ScriptedIO(*answers(model), "telegram", telegram.token, "")
         await setup(home, io)
     text = "\n".join(io.output)
     assert "/help@pion_test_bot" in text
@@ -476,9 +480,9 @@ async def test_setup_telegram_explains_group_privacy_mode(home, model, can_read)
 async def test_setup_language_persisted_and_preselected(home, model, monkeypatch):
     monkeypatch.setenv("PION_AGENT_LANG", "zh")
     model.script(reply("OK"), reply("OK"))
-    await setup(home, ScriptedIO("en", *answers(model)[1:], "4", ""))
+    await setup(home, ScriptedIO("en", *answers(model)[1:], "skip", ""))
     assert load_config(home).language == "en"
-    io = ScriptedIO("", *answers(model)[1:], "4", "")
+    io = ScriptedIO("", *answers(model)[1:], "skip", "")
     await setup(home, io)
     assert io.prompts[0][1] == "en"
 
@@ -496,7 +500,7 @@ async def test_setup_language_default_from_env(home, model, monkeypatch, env, lo
     if locale is not None:
         monkeypatch.setenv("LANG", locale)
     model.script(reply("OK"))
-    io = ScriptedIO("", *answers(model)[1:], "4", "")
+    io = ScriptedIO("", *answers(model)[1:], "skip", "")
     await setup(home, io)
     assert io.prompts[0][1] == expected
     assert load_config(home).language == expected
@@ -505,7 +509,7 @@ async def test_setup_language_default_from_env(home, model, monkeypatch, env, lo
 async def test_setup_english_prompts(home, model, monkeypatch):
     monkeypatch.setenv("PION_AGENT_LANG", "en")
     model.script(http_error(401))
-    io = ScriptedIO("en", *answers(model)[1:], "y", "4", "")
+    io = ScriptedIO("en", *answers(model)[1:], "y", "skip", "")
     await setup(home, io)
     text = "\n".join([prompt for prompt, _, _ in io.prompts] + io.output)
     assert not re.search(r"[\u4e00-\u9fff]", text)
@@ -516,7 +520,7 @@ async def test_setup_english_prompts(home, model, monkeypatch):
 
 async def test_setup_chinese_prompts_unchanged(home, model):
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model), "4", "")
+    io = ScriptedIO(*answers(model), "skip", "")
     await setup(home, io)
     assert {"服务商名字", "模型密钥", "是否启用 OpenAI 兼容入口"} <= {
         prompt for prompt, _, _ in io.prompts
@@ -566,7 +570,7 @@ async def test_setup_language_picker_uses_preselected_language(home, monkeypatch
 async def test_setup_picks_model_from_list(home, model):
     model.script_models({"data": [{"id": "first"}, {"id": "second"}]})
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model)[:5], "second", "", "4", "")
+    io = ScriptedIO(*answers(model)[:5], "second", "", "skip", "")
     await setup(home, io)
     assert load_config(home).chat.model == "second"
     assert model.requests[0]["model"] == "second"
@@ -581,7 +585,7 @@ async def test_setup_window_from_api_shows_source_no_confirm(home, model, monkey
     monkeypatch.setenv("PION_AGENT_LANG", language)
     model.script_models({"data": [{"id": "test-model", "context_length": 4096}]})
     model.script(reply("OK"))
-    io = ScriptedIO(language, *answers(model)[1:6], "4", "")
+    io = ScriptedIO(language, *answers(model)[1:6], "skip", "")
     await setup(home, io)
     assert expected in io.output
     assert not any("window" in prompt.lower() or "窗口" in prompt for prompt, _, _ in io.prompts)
@@ -592,7 +596,7 @@ async def test_setup_window_from_table(home, model, monkeypatch):
     monkeypatch.setattr(model_catalog, "KNOWN_WINDOWS", {"test-model": 8192})
     model.script_models({"data": [{"id": "test-model"}]})
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model)[:6], "4", "")
+    io = ScriptedIO(*answers(model)[:6], "skip", "")
     await setup(home, io)
     assert "已自动取得上下文窗口：8192 tokens（来源：内置表）" in io.output
     assert not any("窗口" in prompt for prompt, _, _ in io.prompts)
@@ -614,7 +618,7 @@ async def test_setup_window_default_requires_confirmation(
 ):
     model.script_models({"data": [{"id": "test-model"}]})
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model)[:6], *responses, "4", "")
+    io = ScriptedIO(*answers(model)[:6], *responses, "skip", "")
     await setup(home, io)
     assert load_config(home).providers["test-provider"].models["test-model"].context_window == expected
     assert io.output.count("上下文窗口必须是正整数") == manual_errors
@@ -629,7 +633,7 @@ async def test_setup_window_default_requires_confirmation(
 ])
 async def test_setup_shows_localized_notice_before_fetching_models(home, model, monkeypatch, language, notice):
     model.script(reply("OK"))
-    io = ScriptedIO(language, *answers(model)[1:6], "4", "")
+    io = ScriptedIO(language, *answers(model)[1:6], "skip", "")
 
     async def fetch(base_url, api_key):
         assert io.output == [notice]
@@ -646,10 +650,10 @@ async def test_setup_shows_localized_notice_before_fetching_models(home, model, 
 async def test_setup_model_list_failure_falls_back_to_manual(home, model, body, status):
     model.script_models(body, status=status)
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model), "4", "")
+    io = ScriptedIO(*answers(model), "skip", "")
     await setup(home, io)
     assert ("模型名", None, False) in io.prompts
-    assert len(io.selections) == 2
+    assert len(io.selections) == 3
     assert "未能取得模型列表，请手动输入模型名。" in io.output
     assert "private" not in "\n".join(io.output)
     assert load_config(home).chat.model == "test-model"
@@ -658,7 +662,7 @@ async def test_setup_model_list_failure_falls_back_to_manual(home, model, body, 
 async def test_setup_manual_entry_option_in_list(home, model):
     model.script_models({"data": [{"id": "listed"}]})
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model)[:5], "__manual__", "unlisted", "", "4", "")
+    io = ScriptedIO(*answers(model)[:5], "__manual__", "unlisted", "", "skip", "")
     await setup(home, io)
     assert io.selections[2][1][-1] == ("__manual__", "手动输入模型名")
     assert ("模型名", None, False) in io.prompts
@@ -667,6 +671,6 @@ async def test_setup_manual_entry_option_in_list(home, model):
 
 async def test_setup_provider_step_shown_with_single_preset(home, model):
     model.script(reply("你好"))
-    io = ScriptedIO(*answers(model), "4", "")
+    io = ScriptedIO(*answers(model), "skip", "")
     await setup(home, io)
     assert io.selections[1] == ("选择服务商", [("custom", "自定义（OpenAI 兼容）")], "custom")
