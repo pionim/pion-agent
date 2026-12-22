@@ -356,7 +356,34 @@ def _market_admin(args: list[str]) -> bool:
         bool(args) and args[0] in {"profile", "update", "service"}
         or len(args) >= 2 and args[0] == "skills" and args[1] in {"install", "update", "remove"}
         or args[:3] in (["skills", "sources", "add"], ["skills", "sources", "remove"])
+        or args[:2] == ["skills", "grant"] and len(args) >= 3
+        and args[2] in {"add", "remove", "set", "unset"}
     )
+
+
+def _pion_args(call: list[str]) -> list[str]:
+    program, *args = call
+    if program == "pion-agent":
+        return [arg for arg in args if arg != "--"]
+    if not re.fullmatch(r"python(?:3(?:\.\d+)?)?", program):
+        return []
+    options = iter(args)
+    for arg in options:
+        if not arg.startswith("-") and Path(arg).name == "pion-agent":
+            return [item for item in options if item != "--"]
+        if not arg.startswith("-") or arg in ("-", "--"):
+            break
+        for index, flag in enumerate(arg[1:], start=2):
+            if flag in "WXm":
+                value = arg[index:] or next(options, "")
+                if flag == "m":
+                    if value in {"pion_agent", "pion_agent.__main__", "pion_agent.cli.main"}:
+                        return [item for item in options if item != "--"]
+                    return []
+                break
+            if flag not in "bBdEiIOPqRsStuvx":
+                return []
+    return []
 
 
 def _self_modifies(words: list[str], invocations: list[list[str]], home: Home) -> bool:
@@ -371,13 +398,11 @@ def _self_modifies(words: list[str], invocations: list[list[str]], home: Home) -
         r"(?:(?:\.env|config\.yaml|api_keys\.json)(?=$|\s)|(?:pairing|cron|plugins)(?=$|[/\s]))"
     )
     return any(protected.search(word) for word in words) or any(
-        call[0] == "pion-agent" and (_market_admin(call[1:]) or any(
-            word in {
-                "owner", "pairing", "api-keys", "model", "toolsets", "cron", "mcp", "plugins", "kanban",
-            }
-            for word in call[1:]
-        ))
-        for call in invocations
+        _market_admin(args) or any(
+            word in {"owner", "pairing", "api-keys", "model", "toolsets", "cron", "mcp", "plugins", "kanban"}
+            for word in args
+        )
+        for args in map(_pion_args, invocations)
     )
 
 

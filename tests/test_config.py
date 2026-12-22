@@ -1,10 +1,50 @@
 import stat
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 import yaml
 
 from pion_agent.errors import UserFacingError
+
+
+def test_group_defaults_and_grants_are_parsed(home, api):
+    api.update_config(home, "skills", {"allow": ["a"], "subagent": []})
+    api.update_config(home, "group_defaults", {"toolsets": ["web", "skills"], "skills": ["*"]})
+    api.update_config(home, "groups", {"fake:g1": {"skills": ["b"]}})
+    api.update_config(home, "dms", {"fake:d1": {"skills": []}})
+    config = api.load_config(home)
+    assert (config.skills_allow, config.skills_subagent) == (("a",), ())
+    assert (config.has_group_defaults, config.group_default_skills) == (True, ("*",))
+    assert (config.group_skills, config.dm_skills) == ({"fake:g1": ("b",)}, {"fake:d1": ()})
+    assert api.unknown_config_warnings(config) == ()
+
+
+@pytest.mark.parametrize("path", [
+    "skills.allow", "skills.subagent", "group_defaults.skills", "group_defaults.toolsets",
+    "groups.fake:g1.skills", "dms.fake:d1.skills",
+])
+def test_grant_lists_must_be_string_lists(home, api, path):
+    api.update_config(home, path, "a")
+    with pytest.raises(UserFacingError, match=path):
+        api.load_config(home)
+
+
+@pytest.mark.parametrize("value", ["{}", ""])
+def test_empty_group_defaults_section_counts_as_present(home, api, value):
+    assert api.load_config(home).has_group_defaults is False
+    home.config_file.write_text(f"group_defaults: {value}\n", encoding="utf-8")
+    assert api.load_config(home).has_group_defaults is True
+
+
+def test_group_toolsets_for_fallback(api):
+    base = api.Config({}, None, None, group_toolsets={"c:own": ("todo",)})
+    assert api.group_toolsets_for(base, "c", "x") == ("web",)
+    config = replace(base, has_group_defaults=True, group_default_toolsets=("web", "skills"))
+    assert api.group_toolsets_for(config, "c", "x") == ("web", "skills")
+    assert api.group_toolsets_for(config, "c", "own") == ("todo",)
+    assert api.group_toolsets_for(replace(config, group_default_toolsets=()), "c", "x") == ()
+    assert config.restricted_toolsets == ("web",)
 
 
 @pytest.fixture

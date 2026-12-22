@@ -182,6 +182,46 @@ async def test_prompt_contains_parent_results_and_feedback(worker_case):
     assert "dependency result" in messages and "review feedback" in messages
 
 
+async def test_worker_index_is_limited_by_subagent_list(worker_case):
+    from test_skills import make_skill
+
+    home, model, _, _, _ = worker_case
+    update_config(home, "skills.subagent", ["a"])
+    make_skill(home.skills_dir, "a")
+    make_skill(home.skills_dir, "b")
+    model.script(reply("ok"))
+    async with launch(worker_case) as process:
+        assert (await finish(process))[0] == 0
+    prompt = model.requests[0]["messages"][0]["content"]
+    assert "- a:" in prompt
+    assert "- b:" not in prompt
+
+
+async def test_worker_delegation_inherits_subagent_skill_grant(worker_case):
+    from test_skills import make_skill
+
+    home, model, board, task, _ = worker_case
+    update_config(home, "skills.subagent", ["a"])
+    for name in ("a", "b"):
+        make_skill(home.skills_dir, name)
+    model.script(
+        tool_calls(("delegate_task", '{"goal":"检查技能授权"}')),
+        tool_calls(("skill_view", '{"name":"b"}')),
+        reply("清单外技能不可用"),
+        tool_calls(("kanban_complete", '{"summary":"委派检查完成"}')),
+    )
+    async with launch(worker_case) as process:
+        assert (await finish(process))[0] == 0
+    parent, child, result, _ = model.requests
+    for request in (parent, child):
+        prompt = request["messages"][0]["content"]
+        assert "- a:" in prompt and "- b:" not in prompt
+    assert "delegated task" in child["messages"][0]["content"]
+    error, = [json.loads(message["content"]) for message in result["messages"] if message["role"] == "tool"]
+    assert error == {"error": "Unknown skill"}
+    assert board.get(task.id).status == "done"
+
+
 async def test_worker_does_not_take_gateway_lock(worker_case):
     home, model, _, _, _ = worker_case
     model.script(reply("lock independent"))

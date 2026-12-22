@@ -276,6 +276,53 @@ async def test_child_toolsets_default_and_excluded(setup):
     }
 
 
+async def test_group_child_inherits_default_toolsets(setup):
+    server, _, _, _, create = setup
+    agent, _ = create(has_group_defaults=True, group_default_toolsets=("delegation", "terminal"))
+    group = replace(CTX, chat_kind="group", role=Role.RESTRICTED)
+    server.script(call(goal="群任务"), reply("子轮完成"), reply("父轮完成"))
+    assert (await run_parent(agent, group)).status == "ok"
+    _, child, _ = server.requests
+    assert schemas(child) == {"terminal", "process_manage"}
+
+
+async def test_child_index_is_limited_by_subagent_list(setup, home):
+    from test_skills import make_skill
+
+    server, _, _, _, create = setup
+    make_skill(home.skills_dir, "a")
+    make_skill(home.skills_dir, "b")
+    agent, _ = create(owner_toolsets=("skills", "delegation"), skills_subagent=("a",))
+    server.script(call(goal="子任务"), reply("完成"), reply("父轮"))
+    assert (await run_parent(agent)).status == "ok"
+    parent, child, _ = server.requests
+    assert "- a:" in parent["messages"][0]["content"]
+    assert "- b:" in parent["messages"][0]["content"]
+    assert "- a:" in child["messages"][0]["content"]
+    assert "- b:" not in child["messages"][0]["content"]
+
+
+async def test_group_child_keeps_group_grant(setup, home):
+    from test_skills import make_skill
+
+    server, _, _, _, create = setup
+    for name in ("a", "b", "z"):
+        make_skill(home.skills_dir, name)
+    group = replace(CTX, chat_kind="group", role=Role.RESTRICTED)
+    agent, _ = create(
+        group_default_toolsets=("skills", "delegation"),
+        group_skills={f"{group.channel}:{group.chat_id}": ("a", "b")},
+        skills_subagent=("b", "z"),
+    )
+    server.script(call(goal="群子任务"), reply("完成"), reply("父轮"))
+    assert (await run_parent(agent, group)).status == "ok"
+    _, child, _ = server.requests
+    prompt = child["messages"][0]["content"]
+    assert "- b:" in prompt
+    assert "- a:" not in prompt
+    assert "- z:" not in prompt
+
+
 async def test_child_cannot_exceed_parent(setup):
     server, store, _, _, create = setup
     restricted = replace(CTX, role=Role.RESTRICTED)

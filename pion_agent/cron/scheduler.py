@@ -10,8 +10,9 @@ from typing import TYPE_CHECKING
 from pion_agent.agent import TurnContext, TurnSink
 from pion_agent.apikeys import redact_secrets
 from pion_agent.approval import _cron_delivery
-from pion_agent.config import resolve_timezone
+from pion_agent.config import group_toolsets_for, resolve_timezone
 from pion_agent.errors import UserFacingError
+from pion_agent.grants import skill_grant
 from pion_agent.identity import Role
 from pion_agent.skills import SkillError
 
@@ -224,16 +225,17 @@ class Scheduler:
         toolsets = None
         if origin.chat_kind == "group":
             config = self._runtime.config
-            toolsets = frozenset(config.group_toolsets.get(
-                f"{origin.channel}:{origin.chat_id}", config.restricted_toolsets,
-            ))
+            toolsets = frozenset(group_toolsets_for(config, origin.channel, origin.chat_id))
         return TurnContext(
             f"cron:{job.id}:{run.run_id}", channel, chat_id, role, f"定时任务 {job.name}",
             sender_id=origin.sender_id, chat_kind=origin.chat_kind, mode="cron", toolsets=toolsets,
+            grant_chat=(origin.channel, origin.chat_id),
         )
 
-    def _prompt(self, job: Job) -> str:
-        library = self._runtime._services["skills"]
+    def _prompt(self, job: Job, ctx: TurnContext) -> str:
+        library = self._runtime._services["skills"].with_allowed(
+            skill_grant(ctx, self._runtime.config),
+        )
         parts = []
         for name in job.skills:
             try:
@@ -251,7 +253,7 @@ class Scheduler:
         scope = _cron_delivery.set((kind, lambda: self._valid_target(job.deliver)))
         try:
             try:
-                result = await self._runtime.agent.run_turn(ctx, self._prompt(job), sink, cancel)
+                result = await self._runtime.agent.run_turn(ctx, self._prompt(job, ctx), sink, cancel)
                 status, text = result.status, result.text
                 detail = redact_secrets(
                     sink.note or "无法完成对话", self._runtime.console_secrets,

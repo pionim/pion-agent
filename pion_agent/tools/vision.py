@@ -7,8 +7,9 @@ import httpx
 
 from pion_agent.config import ResolvedModel, resolve_model
 from pion_agent.errors import UserFacingError
+from pion_agent.grants import skill_grant
 from pion_agent.llm import ChatModel, Completed, LLMError
-from pion_agent.tools.files import is_protected, resolve_path
+from pion_agent.tools.files import SKILL_PATH_ERROR, resolve_protected_path
 from pion_agent.tools.registry import Tool, ToolContext
 from pion_agent.tools.web import UnsafeURL, safe_fetch
 
@@ -51,9 +52,11 @@ async def _analyze(args: dict, ctx: ToolContext) -> dict:
             if len(data) == _MAX_BYTES:
                 return {"error": "图片达到下载上限（10 MB），可能已被截断。"}
         else:
-            path = resolve_path(source, ctx)
-            if is_protected(path, ctx.home) == "secret":
+            path, risk = resolve_protected_path(source, ctx, skill_grant(ctx.turn, ctx.config))
+            if risk == "secret":
                 return {"error": "不能分析密钥文件。"}
+            if risk == "skill":
+                return {"error": SKILL_PATH_ERROR}
             if not path.is_file():
                 return {"error": "图片文件不存在或不是普通文件。"}
             mime = mimetypes.guess_type(path.name)[0] or ""

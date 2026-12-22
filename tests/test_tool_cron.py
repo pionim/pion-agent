@@ -28,19 +28,24 @@ def cron_tool(home):
         restricted_toolsets=frozenset({"cron"}), group_toolsets={"fake:team": frozenset({"cron"})},
     )
 
-    def context(turn):
+    def context(turn, **options):
         return ToolContext(
-            turn, 1, home, config, {}, asyncio.Event(), {"cron_jobs": store, "gateway": gateway},
+            turn, 1, home, replace(config, **options), {}, asyncio.Event(),
+            {"cron_jobs": store, "gateway": gateway},
         )
 
     async def call(action, turn=OWNER, **args):
+        tool_ctx = context(turn, **options)
         result = await registry.dispatch(
-            "cronjob", json.dumps(dict(action=action, **args)), context(turn),
-            toolsets_for_turn(turn, config, registry),
+            "cronjob", json.dumps(dict(action=action, **args)), tool_ctx,
+            toolsets_for_turn(turn, tool_ctx.config, registry),
         )
         return json.loads(result)
 
-    return SimpleNamespace(call=call, store=store, gateway=gateway, registry=registry, ctx=context)
+    options = {}
+    return SimpleNamespace(
+        call=call, store=store, gateway=gateway, registry=registry, ctx=context, options=options,
+    )
 
 
 async def create(cron_tool, turn=OWNER, **args):
@@ -58,6 +63,17 @@ async def test_create_from_dm_defaults_to_origin(cron_tool):
     assert job.deliver == ("fake", "dm", "owner")
     assert result["next_run_at"].endswith("+07:00")
     assert result["schedule"] == "every 2h" and result["state"] == "active"
+
+
+async def test_skills_outside_grant_are_refused(cron_tool):
+    cron_tool.options["group_skills"] = {"fake:team": ("a",)}
+    refused = await create(cron_tool, GROUP, skills=["a", "b"])
+    assert refused == {"error": "本会话未授权这些技能：b"}
+    assert cron_tool.store.list() == []
+    job = await create(cron_tool, GROUP, skills=["a"])
+    result = await cron_tool.call("update", OWNER, job_id=job["id"], skills=["b"])
+    assert result == {"error": "本会话未授权这些技能：b"}
+    assert cron_tool.store.get(job["id"]).skills == ("a",)
 
 
 async def test_create_from_local_uses_home_chat(cron_tool):

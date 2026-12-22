@@ -298,6 +298,71 @@ def approve_group(rig):
     identity.approve("fake", code)
 
 
+@pytest.mark.parametrize("deliver", [("fake", "group", "g1"), DELIVERY])
+async def test_group_job_preloads_only_granted_skills(rig, deliver, home):
+    approve_group(rig)
+    for name, body in (("a", "甲步骤"), ("b", "乙步骤")):
+        rig.runtime._services["skills"].create(
+            name, f"---\nname: {name}\ndescription: d\n---\n{body}\n",
+        )
+    update_config(home, "groups", {"fake:g1": {"toolsets": ["skills"], "skills": ["a"]}})
+    update_config(home, "tools.restricted", ["skills"])
+    await rig.runtime.reload()
+    rig.create(
+        skills=("a", "b"), deliver=deliver,
+        origin=replace(ORIGIN, chat_kind="group", chat_id="g1", role="restricted"),
+    )
+    rig.model.script(reply("完成"), reply("完成"))
+    await rig.tick(minutes=1)
+    text = rig.model.requests[0]["messages"][-1]["content"]
+    assert "甲步骤" in text and "乙步骤" not in text and "技能 b 不可用" in text
+    prompt = rig.model.requests[0]["messages"][0]["content"]
+    assert "- a:" in prompt and "- b:" not in prompt
+    update_config(home, "groups", {"fake:g1": {"toolsets": ["skills"], "skills": []}})
+    await rig.runtime.reload()
+    await rig.tick(minutes=1440)
+    assert "甲步骤" not in rig.model.requests[1]["messages"][-1]["content"]
+
+
+async def test_group_job_delegate_inherits_origin_grant(rig, home):
+    from test_skills import make_skill
+
+    approve_group(rig)
+    for name in ("a", "b"):
+        make_skill(home.skills_dir, name)
+    update_config(home, "group_defaults", {"toolsets": ["skills", "delegation"], "skills": ["b"]})
+    update_config(home, "tools.restricted", ["skills", "delegation"])
+    update_config(home, "groups", {"fake:g1": {"skills": ["a"]}})
+    await rig.runtime.reload()
+    rig.create(
+        deliver=DELIVERY, origin=replace(ORIGIN, chat_kind="group", chat_id="g1", role="restricted"),
+    )
+    rig.model.script(
+        tool_calls(("delegate_task", json.dumps({"goal": "检查技能"}))),
+        reply("子任务完成"), reply("完成"),
+    )
+    await rig.tick(minutes=1)
+    _, child, _ = rig.model.requests
+    prompt = child["messages"][0]["content"]
+    assert "- a:" in prompt and "- b:" not in prompt
+
+
+async def test_group_job_inherits_default_toolsets(rig):
+    approve_group(rig)
+    rig.runtime.config = replace(
+        rig.runtime.config, group_toolsets={}, has_group_defaults=True,
+        group_default_toolsets=("terminal",),
+    )
+    rig.create(
+        origin=replace(ORIGIN, chat_kind="group", chat_id="g1", role="restricted"),
+        deliver=("fake", "group", "g1"),
+    )
+    rig.model.script(reply("群结果"))
+    await rig.tick(minutes=1)
+    request, = rig.model.requests
+    assert tool_names(request) == {"terminal", "process_manage"}
+
+
 async def test_group_job_runs_under_group_rules(rig):
     approve_group(rig)
     job = rig.create(

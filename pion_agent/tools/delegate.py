@@ -10,6 +10,7 @@ from typing import Literal, TypedDict
 from uuid import uuid4
 
 from pion_agent.agent import Agent
+from pion_agent.config import group_toolsets_for
 from pion_agent.identity import Role
 from pion_agent.store import Store
 from pion_agent.tools.registry import (
@@ -106,9 +107,7 @@ def _child_toolsets(task: _Task, ctx: ToolContext) -> frozenset[str] | None:
     # 父轮配置是快照。子轮即使遇到配置重载也只能进一步收窄权限。
     turn, config = ctx.turn, ctx.config
     if turn.chat_kind != "dm":
-        configured = config.group_toolsets.get(
-            f"{turn.channel}:{turn.chat_id}", config.restricted_toolsets,
-        )
+        configured = group_toolsets_for(config, turn.channel, turn.chat_id)
     elif turn.role is Role.OWNER:
         configured = config.owner_toolsets
     elif turn.role is Role.RESTRICTED:

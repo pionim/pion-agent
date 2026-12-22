@@ -31,6 +31,15 @@ def add(cli, *args):
     return cli("add", "--prompt", "检查待办", "--schedule", "every 2h", *args)
 
 
+def test_add_warns_about_skills_outside_local_grant(cli, home):
+    update_config(home, "dms", {"local:local": {"skills": ["a"]}})
+    status, output = add(cli, "--skill", "a", "--skill", "b")
+    assert status == 0
+    assert "本机定时任务未授权这些技能：b" in output
+    job, = JobStore(home.cron_dir).list()
+    assert job.skills == ("a", "b")
+
+
 def enable_pion(home):
     update_config(home, "channels.pion.enabled", True)
 

@@ -119,6 +119,42 @@ def test_detect_sees_through_quotes_and_line_continuation(approval_module, comma
     assert approval_module.detect(command).key == "rm_recursive"
 
 
+@pytest.mark.parametrize("command", [
+    "pion-agent skills grant add --group c:1 x",
+    "pion-agent skills grant remove --group c:1 x",
+    "pion-agent --profile work skills grant set --global",
+    "pion-agent --profile=work skills grant unset --global",
+    "python3 -m pion_agent --profile work skills grant set --global",
+    "python3 -I -u -B -E -s -OO -m pion_agent skills grant set --global",
+    "python3 -W ignore -X dev -mpion_agent skills grant set --global",
+    "python3 -Wignore -Xdev -m pion_agent.cli.main skills grant set --global",
+    "pion-agent -- skills grant set --global",
+    "pion-agent skills -- grant set --global",
+    "pion-agent skills grant -- set --global",
+    "python3 -I -m pion_agent toolsets enable skills",
+    "pion-agent toolsets enable skills --group-default",
+    "python3 -I -m pion_agent toolsets disable skills --group-default",
+    "python -t -m pion_agent skills grant set --global",
+    "python -m pion_agent.__main__ skills grant set --global",
+    "python -B /opt/bin/pion-agent skills grant set --global",
+    "python3 -B -mpion_agent pairing list",
+    "python3 -m pion_agent.cli.main --profile work owner list",
+])
+def test_grant_writes_count_as_self_modification(command, approval_module):
+    assert approval_module.detect(command) == approval_module.SELF_MODIFY
+
+
+@pytest.mark.parametrize("command", [
+    "pion-agent skills grant list",
+    "python3 -I -m pion_agent skills grant show --global",
+    "python3 -m unrelated skills grant set --global",
+    "python3 script.py -m pion_agent skills grant set --global",
+    "python3 -W -m pion_agent skills grant set --global",
+])
+def test_read_only_or_non_agent_commands_do_not_count_as_self_modification(command, approval_module):
+    assert approval_module.detect(command) != approval_module.SELF_MODIFY
+
+
 def test_self_modify_detects_home_paths_and_admin_commands(approval_module, home, monkeypatch):
     monkeypatch.setenv("PION_AGENT_HOME", str(home.root))
     for command in (
@@ -391,6 +427,18 @@ async def test_cron_cli_and_files_are_self_modify(scenario, approval_module, hom
         assert [button.label for button in buttons(channel)] == ["允许一次", "拒绝"]
         await click(channel, "拒绝")
         assert await task is False
+
+
+async def test_skill_grant_write_still_requires_owner_approval(scenario, approval_module):
+    case = scenario(yaml="approvals: {mode: off, always_allow: [self_modify]}")
+    _, _, channel = case
+    command = "pion-agent skills grant set --global a"
+    risk = approval_module.detect(command)
+    assert risk == approval_module.SELF_MODIFY
+    task = await start_check(case, risk, command)
+    assert [button.label for button in buttons(channel)] == ["允许一次", "拒绝"]
+    await click(channel, "拒绝")
+    assert await task is False
 
 
 async def test_mcp_cli_is_self_modify(scenario, approval_module):

@@ -22,7 +22,7 @@ from pion_agent.identity import Role
 from pion_agent.lock import GatewayLock
 from pion_agent.paths import resolve_home
 from pion_agent.service import service_spec
-from pion_agent.tools.files import is_protected
+from pion_agent.tools.files import _ProtectedPaths
 from pion_agent.tools.registry import ToolContext, toolsets_for
 from tests.fakes.git_repos import commit, git, make_repo, skill_md
 
@@ -238,17 +238,17 @@ def test_update_completes_once(home, tmp_path, monkeypatch, capsys, bad_selfchec
 def test_service_units_and_update_state_are_guarded(home):
     assert main(["profile", "create", "worker"]) == 0
     worker = resolve_home("worker")
-    assert is_protected(home.base_root / "update.json", worker) == "guarded"
+    assert _ProtectedPaths(worker).classify(home.base_root / "update.json") == "guarded"
     for platform in ("darwin", "linux"):
         for profile in (home, worker):
             unit = service_spec(profile, platform=platform).unit_path
-            assert is_protected(unit, worker) == "guarded"
-            assert is_protected(unit.with_name("unrelated" + unit.suffix), worker) is None
+            assert _ProtectedPaths(worker).classify(unit) == "guarded"
+            assert _ProtectedPaths(worker).classify(unit.with_name("unrelated" + unit.suffix)) is None
         other = resolve_home("other-root", env={"PION_AGENT_HOME": str(home.root / "other")})
         unit = service_spec(other, platform=platform).unit_path
         unit.parent.mkdir(parents=True, exist_ok=True)
         unit.write_text("另一个根目录安装的服务")
         alias = home.root / f"{platform}-alias"
         alias.symlink_to(unit)
-        assert is_protected(unit, worker) == "guarded"
-        assert is_protected(alias, worker) == "guarded"
+        assert _ProtectedPaths(worker).classify(unit) == "guarded"
+        assert _ProtectedPaths(worker).classify(alias) == "guarded"

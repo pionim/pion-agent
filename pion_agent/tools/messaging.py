@@ -2,7 +2,8 @@ import stat
 from functools import partial
 
 from pion_agent.gateway import Gateway
-from pion_agent.tools.files import is_protected, resolve_path
+from pion_agent.grants import skill_grant
+from pion_agent.tools.files import SKILL_PATH_ERROR, resolve_protected_path
 from pion_agent.tools.registry import Tool, ToolContext
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -26,6 +27,7 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
     if channel is None:
         return {"error": "当前对话的渠道不可用。"}
     chat_id = ctx.turn.chat_id
+    grant = skill_grant(ctx.turn, ctx.config)
     sent = []
     errors = []
     if not files:
@@ -37,9 +39,11 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
             return {"error": "消息已被钩子丢弃。"}
     for index, raw_path in enumerate(files):
         try:
-            path = resolve_path(raw_path, ctx)
-            if is_protected(path, ctx.home) == "secret":
+            path, risk = resolve_protected_path(raw_path, ctx, grant)
+            if risk == "secret":
                 error = "不能发送密钥文件。"
+            elif risk == "skill":
+                error = SKILL_PATH_ERROR
             elif not stat.S_ISREG((metadata := path.stat()).st_mode):
                 error = "只能发送普通文件。"
             elif metadata.st_size > _MAX_BYTES:

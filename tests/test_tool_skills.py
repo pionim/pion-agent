@@ -2,6 +2,7 @@ import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,6 +36,21 @@ def make_skill(root, extra=""):
     content = f"---\nname: demo\ndescription: Example skill\n{extra}---\n正文\n"
     (directory / "SKILL.md").write_text(content, encoding="utf-8")
     return directory, content
+
+
+@pytest.mark.parametrize("injected", [False, True])
+async def test_tools_only_see_granted_skills(context, injected):
+    make_skill(context.home.skills_dir)
+    if injected:
+        context.services["skills"] = SkillLibrary(context.home.skills_dir, env={}, toolsets=())
+    context.config = replace(context.config, dm_skills={"fake:c1": ()})
+    assert await call(context, "skills_list") == {"skills": [], "broken": []}
+    hidden = await call(context, "skill_view", name="demo")
+    assert hidden == await call(context, "skill_view", name="nope") == {"error": "Unknown skill"}
+    patched = await call(
+        context, "skill_manage", action="patch", name="demo", old_string="a", new_string="b",
+    )
+    assert patched == {"error": "Unknown skill"}
 
 
 @pytest.mark.parametrize("registry_available", [True, False])
@@ -88,6 +104,61 @@ async def test_skill_view_unknown_name(context):
     assert "unknown" in result["error"].lower()
 
 
+async def test_skill_view_hides_supporting_file_outside_grant(context):
+    directory, _ = make_skill(context.home.skills_dir)
+    (directory / "note.md").write_text("hidden", encoding="utf-8")
+    context.config = replace(context.config, dm_skills={"fake:c1": ()})
+    for name in ("demo", "missing"):
+        assert await call(context, "skill_view", name=name, file_path="note.md") == {
+            "error": "Unknown skill",
+        }
+
+
+@pytest.mark.parametrize("mode", ["chat", "kanban"])
+async def test_skill_manage_update_hides_ungranted_skills(context, monkeypatch, mode):
+    from pion_agent.tools import skills
+
+    make_skill(context.home.skills_dir)
+    context.turn = replace(context.turn, mode=mode)
+    context.config = replace(
+        context.config, **({"dm_skills": {"fake:c1": ()}} if mode == "chat"
+                           else {"skills_subagent": ()}),
+    )
+
+    def unexpected_plan(*args):
+        pytest.fail("Updating a hidden skill must not plan an update or request approval")
+
+    monkeypatch.setattr(skills, "plan_update", unexpected_plan)
+    context.services["approvals"] = object()
+    for name in ("demo", "missing"):
+        assert await call(context, "skill_manage", action="update", name=name) == {
+            "error": "Unknown skill",
+        }
+
+
+async def test_skill_manage_updates_granted_market_skill(context, tmp_path, monkeypatch):
+    from pion_agent.skillhub import Checkout, Records, manage
+
+    directory, content = make_skill(tmp_path)
+    source = "https://example.invalid/demo.git"
+
+    def fetch(home, target, *, refresh=False):
+        return Checkout(target, directory, ("b" if refresh else "a") * 40)
+
+    async def approve(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(manage, "fetch_source", fetch)
+    context.services["approvals"] = SimpleNamespace(check=approve)
+    context.config = replace(context.config, dm_skills={"fake:c1": ("demo",)})
+    assert (await call(context, "skill_manage", action="install", source=source))["commit"] == "a" * 40
+    updated = content + "更新内容\n"
+    (directory / "SKILL.md").write_text(updated, encoding="utf-8")
+    assert (await call(context, "skill_manage", action="update", name="demo"))["commit"] == "b" * 40
+    assert Records(context.home.skills_dir).get("demo").commit == "b" * 40
+    assert (await call(context, "skill_view", name="demo"))["content"] == updated
+
+
 async def test_skill_view_large_content_still_returns_json(context):
     directory, _ = make_skill(context.home.skills_dir)
     (directory / "large.txt").write_text('"\n' * 50_006, encoding="utf-8")
@@ -126,6 +197,16 @@ async def test_skill_manage_create_tool_result_has_note(context):
     }
     assert (directory / "SKILL.md").read_text(encoding="utf-8") == _MANAGED_CONTENT
     assert (await call(context, "skill_view", name="demo"))["content"] == _MANAGED_CONTENT
+
+
+async def test_skill_manage_create_hidden_skill_requires_grant(context):
+    context.config = replace(context.config, dm_skills={"fake:c1": ()})
+    result = await call(
+        context, "skill_manage", action="create", name="demo", content=_MANAGED_CONTENT,
+    )
+    assert result["ok"] is True
+    assert result["note"] == "已创建技能。此会话需先获得该技能授权才能使用。"
+    assert await call(context, "skill_view", name="demo") == {"error": "Unknown skill"}
 
 
 @pytest.mark.parametrize("action, missing, args", [

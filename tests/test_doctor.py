@@ -16,6 +16,8 @@ from test_run import configure_model, configure_pion, running, wait_until
 from pion_agent.cli.doctor_cmd import run_doctor
 from pion_agent.cli.main import build_runtime, main
 from pion_agent.config import update_config
+from pion_agent.identity import Identity
+from pion_agent.paths import resolve_home
 
 
 async def diagnose(home, *, owner=False):
@@ -148,6 +150,114 @@ async def test_doctor_flags_broken_skill(home):
     diagnostics = lines[lines.index("记忆与技能") + 1:]
     assert any(line.startswith("✗") and "broken" in line and "frontmatter" in line
                for line in diagnostics)
+
+
+async def test_doctor_reports_grant_problems(home):
+    from test_skills import make_skill
+
+    make_skill(home.skills_dir, "script", "name: script\ndescription: test\nrequires_toolsets: [terminal]")
+    update_config(home, "group_defaults", {"toolsets": ["skills"]})
+    update_config(home, "groups", {
+        "fake:no-tools": {"toolsets": ["web"], "skills": ["ghost"]},
+        "fake:needs-terminal": {"skills": ["script"]},
+        "fake:unsafe": {"toolsets": ["skills", "terminal"], "skills": ["script"]},
+        "fake:empty": {"toolsets": ["skills"]},
+        "fake:unlimited": {"toolsets": ["terminal"], "skills": ["*"]},
+    })
+    async with FakeModelServer() as model:
+        configure_model(home, model.base_url)
+        model.script(reply("好"))
+        status, lines = await diagnose(home)
+    assert status == 0
+    warnings = [line for line in lines if line.startswith("!")]
+    assert any("fake:no-tools" in line and "没有安装：ghost" in line for line in warnings)
+    assert any("fake:no-tools" in line and "不会生效" in line for line in warnings)
+    assert any(
+        "fake:needs-terminal" in line and "toolset: terminal" in line
+        and "groups.fake:needs-terminal.toolsets: [skills, terminal]" in line
+        and "--group-default" not in line
+        for line in warnings
+    )
+    assert any("fake:unsafe" in line and "无法强制" in line and "terminal" in line for line in warnings)
+    assert any("fake:empty" in line and "group_defaults" in line and "看不到技能" in line for line in warnings)
+    assert all("fake:unlimited" not in line for line in warnings)
+
+
+@pytest.mark.parametrize(("defaults", "global_grant", "scope"), [
+    (None, ["a"], "skills.allow"),
+    ({"skills": ["a"], "toolsets": ["skills", "terminal"]}, ["a"], "group_defaults.skills"),
+    ({"skills": ["a"]}, None, "group_defaults.skills"),
+])
+async def test_doctor_does_not_apply_generic_toolsets_to_group_grants(home, defaults, global_grant, scope):
+    from test_skills import make_skill
+
+    make_skill(home.skills_dir, "a")
+    if defaults is not None:
+        update_config(home, "group_defaults", defaults)
+    if global_grant is not None:
+        update_config(home, "skills.allow", global_grant)
+    update_config(home, "groups", {"fake:g1": {"toolsets": ["skills"]}})
+    async with FakeModelServer() as model:
+        configure_model(home, model.base_url)
+        model.script(reply("好"))
+        status, lines = await diagnose(home)
+    assert status == 0
+    assert not any(line.startswith(f"! {scope}：") for line in lines)
+    assert not any("fake:g1" in line and "不会生效" in line for line in lines)
+    if global_grant is not None:
+        assert any("受限私聊" in line and "不会生效" in line for line in lines)
+
+
+async def test_doctor_combines_group_defaults_warnings(home):
+    from test_skills import make_skill
+
+    make_skill(home.skills_dir, "a")
+    update_config(home, "group_defaults", {"skills": ["a"], "toolsets": ["terminal"]})
+    update_config(home, "groups", {"fake:g1": {"toolsets": ["terminal"]}})
+    identity = Identity(home.pairing_dir)
+    for key in ("g2", "g3"):
+        code = identity.request_group_code("fake", key, key)
+        identity.approve("fake", code)
+    async with FakeModelServer() as model:
+        configure_model(home, model.base_url)
+        model.script(reply("好"))
+        _, lines = await diagnose(home)
+    for message in ("不会生效", "无法强制"):
+        inherited = [line for line in lines if message in line and "群 fake:g2" in line]
+        assert len(inherited) == 1 and "群 fake:g3" in inherited[0]
+        assert any("groups.fake:g1" in line and message in line for line in lines)
+    assert not any("groups.fake:g2" in line or "groups.fake:g3" in line for line in lines)
+
+
+async def test_doctor_combines_global_grant_groups(home):
+    update_config(home, "skills.allow", ["ghost"])
+    update_config(home, "channels.pion.allow_groups", ["g1", "g2"])
+    async with FakeModelServer() as model:
+        configure_model(home, model.base_url)
+        model.script(reply("好"))
+        _, lines = await diagnose(home)
+    warnings = [line for line in lines if "群 pion:" in line and "不会生效" in line]
+    assert len(warnings) == 1
+    assert "群 pion:g1" in warnings[0] and "群 pion:g2" in warnings[0]
+
+
+async def test_doctor_checks_group_defaults_without_inheriting_groups(home):
+    from test_skills import make_skill
+
+    work = resolve_home("work", {"PION_AGENT_HOME": str(home.root)})
+    make_skill(work.skills_dir, "a", "name: a\ndescription: test\nrequires_toolsets: [file]")
+    update_config(work, "group_defaults", {"skills": ["a"], "toolsets": ["terminal"]})
+    async with FakeModelServer() as model:
+        configure_model(work, model.base_url)
+        model.script(reply("好"))
+        _, lines = await diagnose(work)
+    assert any(line.startswith("! group_defaults：") and "无法强制" in line for line in lines)
+    assert any(line.startswith("! group_defaults：") and "清单不会生效" in line for line in lines)
+    assert any(
+        line.startswith("! group_defaults：") and "toolset: file" in line
+        and "pion-agent --profile work toolsets enable file --group-default" in line
+        for line in lines
+    )
 
 
 async def test_doctor_reports_each_enabled_channel(home):
@@ -627,21 +737,21 @@ async def test_doctor_reports_kanban_counts_lock_and_unknown_assignees(home):
 
 
 def test_kanban_paths_guarded_except_workspaces(home):
-    from pion_agent.tools.files import is_protected
+    from pion_agent.tools.files import _ProtectedPaths
 
     directory = home.kanban_dir / "boards" / "default"
-    assert is_protected(directory / "board.db", home) == "guarded"
-    assert is_protected(home.kanban_dir / ".dispatcher.lock", home) == "guarded"
-    assert is_protected(directory / "workspaces" / "1" / "output", home) is None
+    assert _ProtectedPaths(home).classify(directory / "board.db") == "guarded"
+    assert _ProtectedPaths(home).classify(home.kanban_dir / ".dispatcher.lock") == "guarded"
+    assert _ProtectedPaths(home).classify(directory / "workspaces" / "1" / "output") is None
 
     workspace = directory / "workspaces"
     workspace.mkdir(parents=True)
     alias = workspace / "alias"
     alias.symlink_to(directory / "board.db")
-    assert is_protected(alias, home) == "guarded"
+    assert _ProtectedPaths(home).classify(alias) == "guarded"
     escaped = home.kanban_dir / "alias"
     escaped.symlink_to(workspace, target_is_directory=True)
-    assert is_protected(escaped / "output", home) == "guarded"
+    assert _ProtectedPaths(home).classify(escaped / "output") == "guarded"
 
 
 async def test_manual_dispatch_dry_run_tick_and_lock(home):

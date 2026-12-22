@@ -181,7 +181,7 @@ async def test_send_voice_default_falls_back_to_file(tmp_path):
 
 def test_browser_state_is_secret_across_profiles(tmp_path):
     from pion_agent.paths import resolve_home
-    from pion_agent.tools.files import is_protected
+    from pion_agent.tools.files import _ProtectedPaths
 
     env = {"PION_AGENT_HOME": str(tmp_path)}
     home = resolve_home("default", env)
@@ -192,7 +192,7 @@ def test_browser_state_is_secret_across_profiles(tmp_path):
     assert home.browser_state_file == home.browser_dir / "state.json"
     assert not home.browser_dir.exists()
     assert not other.browser_dir.exists()
-    assert is_protected(home.browser_state_file, home) == "secret"
-    assert is_protected(other.browser_state_file, home) == "secret"
-    assert is_protected(home.browser_state_file, other) == "secret"
-    assert is_protected(other.browser_dir / "screenshot.png", home) is None
+    assert _ProtectedPaths(home).classify(home.browser_state_file) == "secret"
+    assert _ProtectedPaths(home).classify(other.browser_state_file) == "secret"
+    assert _ProtectedPaths(other).classify(home.browser_state_file) == "secret"
+    assert _ProtectedPaths(home).classify(other.browser_dir / "screenshot.png") is None

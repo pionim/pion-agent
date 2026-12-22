@@ -5,6 +5,7 @@ from pion_agent.config import Config, resolve_timezone
 from pion_agent.cron.jobs import NO_DELIVERY, Job, JobStore, Origin
 from pion_agent.cron.schedule import next_run, parse_schedule
 from pion_agent.errors import UserFacingError
+from pion_agent.grants import chat_grant
 from pion_agent.identity import Role
 from pion_agent.tools.registry import Tool, ToolContext
 
@@ -122,6 +123,11 @@ def _fields(args: dict, ctx: ToolContext, origin: Origin, now: datetime) -> dict
         skills = args["skills"]
         if not isinstance(skills, list) or not all(isinstance(skill, str) for skill in skills):
             raise UserFacingError("skills 必须是字符串数组")
+        allowed, _ = chat_grant(
+            ctx.config, origin.chat_kind, origin.channel, origin.chat_id, Role(origin.role),
+        )
+        if allowed is not None and (denied := sorted(set(skills) - allowed)):
+            raise UserFacingError("本会话未授权这些技能：" + "、".join(denied))
         changes["skills"] = tuple(skills)
     if "deliver" in args:
         changes["deliver"] = _delivery(args, ctx, origin)

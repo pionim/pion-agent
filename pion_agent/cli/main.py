@@ -31,6 +31,7 @@ from pion_agent.cli import (
     run_cmd,
     service_cmd,
     setup_cmd,
+    skill_grants,
     skills_cmd,
     toolsets_cmd,
     update_cmd,
@@ -53,6 +54,7 @@ from pion_agent.gateway import CommandTable, Gateway
 from pion_agent.hooks import HookBus
 from pion_agent.identity import Identity
 from pion_agent.llm import ChatModel
+from pion_agent.lock import gateway_pid
 from pion_agent.mcp.config import _VARIABLE
 from pion_agent.mcp.manager import McpManager
 from pion_agent.memory import MemoryStore
@@ -379,7 +381,18 @@ def _run(args, home: Home) -> int:
     if args.command == "api-keys":
         return apikeys_cmd.run(args, home)
     if args.command == "skills":
-        return skills_cmd.run(args, home)
+        code = skills_cmd.run(args, home)
+        if code == 0 and args.skills_command == "grant" and args.grant_action in skill_grants.WRITE_ACTIONS:
+            try:
+                reloaded = asyncio.run(notify_reload(home))
+            except UserFacingError as error:
+                print(error)
+                reloaded = False
+            if reloaded:
+                print("已通知运行中的网关")
+            elif gateway_pid(home.lock_file) is not None:
+                print("改动尚未生效，请重启网关")
+        return code
     if args.command == "doctor":
         return asyncio.run(doctor_cmd.run(home, check_update=args.check_update))
     if args.command == "chat" and chat_cmd.use_tui(args):
@@ -421,8 +434,9 @@ def _run_admin_command(args, home: Home, out: TextIO) -> int:
     identity = _build_identity(home, config)
     if args.command == "cron":
         return cron_cmd.run(args, home, config, identity, out=out)
-    command = pairing_cmd if args.command == "pairing" else owner_cmd
-    return command.run(args, identity, out=out)
+    if args.command == "pairing":
+        return pairing_cmd.run(args, identity, out=out, config=config)
+    return owner_cmd.run(args, identity, out=out)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

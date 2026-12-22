@@ -8,6 +8,7 @@ from fakes.model_server import drop_after, reply, tool_calls
 from test_agent import CTX, RecordingSink, history
 
 from pion_agent.agent import Agent, TurnResult
+from pion_agent.hooks import HookBus
 from pion_agent.identity import Role
 from pion_agent.tools.registry import Tool, ToolRegistry
 
@@ -76,6 +77,79 @@ async def test_tool_call_round_trip(setup):
     assert_pair(messages[1:3], "call_0")
     assert json.loads(messages[2]["content"]) == {"text": "你好"}
     assert server.requests[1]["messages"][-2:] == messages[1:3]
+
+
+async def test_restricted_skill_scan_logs_unreadable_root(setup, home, monkeypatch, caplog):
+    from pathlib import Path
+
+    server, _, register, agent = setup
+    register("skills_list", toolset="skills")
+    iterdir = Path.iterdir
+    attempts = []
+
+    def unreadable_skills(path):
+        if path == home.skills_dir:
+            attempts.append(path)
+            raise PermissionError("unreadable skill directory")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", unreadable_skills)
+    server.script(reply("完成"))
+    key = f"{CTX.channel}:{CTX.chat_id}"
+    assert (await run(agent(dm_skills={key: ("a",)})))[0].status == "ok"
+    assert "无法扫描会话的技能目录" in caplog.text
+    assert attempts == [home.skills_dir]
+    prompt = server.requests[0]["messages"][0]["content"]
+    assert "Could not list skill directory" not in prompt
+    assert str(home.skills_dir) not in prompt
+
+
+async def test_changed_grant_starts_a_new_session(setup, home):
+    from test_skills import make_skill
+
+    server, store, register, build_agent = setup
+    register("skills_list", toolset="skills")
+    make_skill(home.skills_dir, "a")
+    make_skill(home.skills_dir, "b")
+    agent = build_agent(owner_toolsets=("skills",))
+    key = f"{CTX.channel}:{CTX.chat_id}"
+    started = []
+
+    async def record_start(event):
+        started.append(event.session_id)
+
+    hooks = HookBus()
+    hooks.register("session_start", record_start, source="test")
+    agent._services["hooks"] = hooks
+    server.script(*(reply("完成") for _ in range(8)))
+
+    async def send(text, names=None):
+        if names is not None:
+            agent._config = replace(agent._config, dm_skills={key: names})
+        assert (await run(agent, text=text))[0].status == "ok"
+        return store.current_session(CTX.conversation_key)
+
+    first = await send("一")
+    assert store.get_session_data(first.id, "skill_grant") is None
+    assert (await send("二")).id == first.id
+    second = await send("三", ("b", "a"))
+    assert second.id != first.id
+    assert store.get_session_data(second.id, "skill_grant") == ["a", "b"]
+    third = await send("四", ("a",))
+    assert third.id != second.id
+    assert "- a:" in third.system_prompt
+    assert "- b:" not in third.system_prompt
+    assert [m["content"] for m in server.requests[-1]["messages"] if m["role"] == "user"] == ["四"]
+    assert (await send("五", ("a",))).id == third.id
+    empty = await send("六", ())
+    assert empty.id != third.id
+    assert store.get_session_data(empty.id, "skill_grant") == []
+    assert (await send("七", ())).id == empty.id
+    reopened = await send("八", ("*",))
+    assert reopened.id != empty.id
+    assert store.get_session_data(reopened.id, "skill_grant") is None
+    assert "- b:" in reopened.system_prompt
+    assert started == [first.id, second.id, third.id, empty.id, reopened.id]
 
 
 async def test_request_carries_tool_schemas_for_role(setup):

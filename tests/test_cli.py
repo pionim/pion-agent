@@ -265,7 +265,8 @@ def test_pairing_list_shows_groups(home, capsys):
     pending = out.split("待批准的群", 1)[1].split("已批准的群", 1)[0]
     assert all(word in pending for word in ("待批准群名", "fake", "g1", code, "60 分钟"))
     assert main(["pairing", "approve", "fake", code]) == 0
-    assert capsys.readouterr().out.strip() == "已批准群 待批准群名（fake）。"
+    approval = capsys.readouterr().out.splitlines()
+    assert approval == ["已批准群 待批准群名（fake）。", "群工具集：web", "技能：全部"]
     assert main(["pairing", "list", "fake"]) == 0
     out = capsys.readouterr().out
     approved = out.split("已批准的群", 1)[1]

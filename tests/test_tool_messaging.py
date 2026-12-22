@@ -1,5 +1,8 @@
 import asyncio
 import json
+import sys
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +15,7 @@ from pion_agent.tools.registry import ToolContext, ToolRegistry
 
 
 @pytest.fixture
-def messaging(home):
+def messaging(home, request):
     from pion_agent.tools.messaging import TOOLS
 
     channel = FakeChannel()
@@ -21,6 +24,8 @@ def messaging(home):
         TurnContext("fake:dm:current", "fake", "current", Role.OWNER, "主人"),
         1, home, Config({}, None, None), {}, asyncio.Event(), {"gateway": gateway},
     )
+    if getattr(request, "param", False):
+        ctx.config = replace(ctx.config, dm_skills={"fake:current": ("a",)})
     registry = ToolRegistry()
     for tool in TOOLS:
         registry.register(tool)
@@ -29,6 +34,33 @@ def messaging(home):
         return json.loads(await registry.dispatch("send_message", json.dumps(args), ctx, {"messaging"}))
 
     return channel, send
+
+
+@pytest.mark.parametrize("messaging", [True], indirect=True)
+async def test_attachment_outside_skill_grant_is_not_sent(messaging, home):
+    from test_skills import make_skill
+
+    channel, send = messaging
+    path = make_skill(home.skills_dir, "b") / "x.png"
+    path.write_bytes(b"abc")
+    result = await send(files=[str(path)])
+    assert result["sent"] == [] and result["errors"][0]["error"]
+    assert not channel.sent_files
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+@pytest.mark.parametrize("messaging", [True], indirect=True)
+async def test_skill_volume_alias_is_not_sent_as_attachment(messaging, home):
+    from test_skills import make_skill
+
+    channel, send = messaging
+    path = make_skill(home.skills_dir, "b") / "x.png"
+    path.write_bytes(b"abc")
+    alternate = Path("/System/Volumes/Data") / path.relative_to("/")
+    assert alternate.samefile(path)
+    result = await send(files=[str(alternate)])
+    assert result["sent"] == [] and result["errors"][0]["error"]
+    assert not channel.sent_files
 
 
 async def test_text_only(messaging):

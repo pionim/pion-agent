@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pion_agent.apikeys import redact_secrets
-from pion_agent.config import Config, redaction_values
+from pion_agent.config import Config, group_toolsets_for, redaction_values
 from pion_agent.identity import Role
 from pion_agent.paths import Home
 
@@ -179,9 +179,7 @@ def toolsets_for_turn(turn: TurnContext, config: Config, registry: ToolRegistry)
     if turn.chat_kind == "dm":
         allowed = toolsets_for(turn.role, config, registry)
     else:
-        configured = config.group_toolsets.get(
-            f"{turn.channel}:{turn.chat_id}", config.restricted_toolsets,
-        )
+        configured = group_toolsets_for(config, turn.channel, turn.chat_id)
         allowed = frozenset(registry.toolsets()).intersection(configured)
     if turn.toolsets is not None:
         allowed &= turn.toolsets

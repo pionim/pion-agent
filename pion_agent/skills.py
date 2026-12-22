@@ -168,6 +168,12 @@ class SkillLibrary:
         self._env = env
         self._toolsets = toolsets
         self._platform = platform
+        self._allowed: frozenset[str] | None = None
+
+    def with_allowed(self, names: frozenset[str] | None) -> SkillLibrary:
+        library = copy(self)
+        library._allowed = names
+        return library
 
     def with_toolsets(self, toolsets: Collection[str]) -> SkillLibrary:
         library = copy(self)
@@ -229,6 +235,8 @@ class SkillLibrary:
                     visit(directory, depth + 1, category if depth > 1 else directory.name)
 
         visit(self.root, 1, None)
+        if self._allowed is not None:
+            return [skills[name] for name in sorted(self._allowed & skills.keys())], []
         return sorted(skills.values(), key=lambda skill: skill.name), broken
 
     def get(self, name: str) -> Skill | None:
@@ -323,7 +331,7 @@ class SkillLibrary:
         data = _validate_marker(name, content)
 
         with self._mutation(create_root=True):
-            if self.get(name) is not None:
+            if self.with_allowed(None).get(name) is not None:
                 raise SkillError("A skill with this name already exists")
             missing = self._missing(data)
             parent = self.root

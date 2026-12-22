@@ -2,7 +2,9 @@ import math
 import sys
 import time
 
+from pion_agent.config import Config, group_toolsets_for
 from pion_agent.errors import UserFacingError
+from pion_agent.grants import chat_grant
 from pion_agent.identity import ApprovedGroup, Identity, Role
 
 
@@ -48,13 +50,21 @@ def _list(identity: Identity, channel: str | None, out) -> None:
         print(f"{group.channel} {group.title} {group.chat_id}", file=out)
 
 
-def run(args, identity: Identity, out=sys.stdout) -> int:
+def run(args, identity: Identity, out=sys.stdout, *, config: Config | None = None) -> int:
     if args.action == "list":
         _list(identity, args.channel, out)
     elif args.action == "approve":
         record = identity.approve(args.channel, args.code, owner=args.owner)
         if isinstance(record, ApprovedGroup):
             print(f"已批准群 {record.title}（{record.channel}）。", file=out)
+            if config is not None:
+                toolsets = group_toolsets_for(config, record.channel, record.chat_id)
+                skills, _ = chat_grant(config, "group", record.channel, record.chat_id, Role.RESTRICTED)
+                print(f"群工具集：{'、'.join(toolsets) or '无'}", file=out)
+                summary = "全部" if skills is None else "、".join(sorted(skills)) or "空清单"
+                print(f"技能：{summary}", file=out)
+                if skills and "skills" not in toolsets:
+                    print("未启用 skills 工具集，清单不会生效。", file=out)
         else:
             suffix = "，并指定为主人。" if args.owner else "。"
             print(f"已批准 {record.user_name}（{record.channel}）{suffix}", file=out)

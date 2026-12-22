@@ -9,6 +9,7 @@ from fakes.channel import FakeChannel
 from fakes.model_server import FakeModelServer, hang, reply, tool_calls
 from test_run import configure_model, wait_until
 
+from pion_agent.admin import run_admin
 from pion_agent.channels.base import Attachment
 from pion_agent.cli.main import build_runtime
 from pion_agent.config import update_config
@@ -61,6 +62,17 @@ def approve_group(identity, chat_id="g1"):
 def approve_owner(identity):
     code = identity.request_code("fake", "u1", "小明", "home")
     identity.approve("fake", code, owner=True)
+
+
+def test_pairing_approve_reports_effective_group_access(home):
+    update_config(home, "group_defaults", {"toolsets": ["skills", "web"], "skills": ["default"]})
+    update_config(home, "groups", {"fake:g1": {"toolsets": ["skills"], "skills": ["specific"]}})
+    identity = Identity(home.pairing_dir)
+    code = identity.request_group_code("fake", "g1", "群")
+    status, output = run_admin(home, ["pairing", "approve", "fake", code])
+    assert status == 0
+    assert "群工具集：skills\n" in output
+    assert "技能：specific\n" in output
 
 
 async def idle(gateway):
@@ -192,6 +204,49 @@ async def test_group_toolsets_override(start):
     assert tools(first).isdisjoint({"memory", "skill_manage", "unknown"})
     assert "terminal" not in tools(second)
     assert not third.get("tools")
+
+
+async def test_group_skill_grant_end_to_end(start, home):
+    from test_skills import make_skill
+
+    for name in ("a", "b"):
+        make_skill(home.skills_dir, name)
+    update_config(home, "group_defaults", {"toolsets": ["web", "skills"], "skills": ["a"]})
+    gateway, ch, identity, model, store = await start()
+    approve_group(identity)
+    approve_owner(identity)
+    code = identity.request_code("fake", "u2", "小红", "private")
+    identity.approve("fake", code)
+    model.script(
+        tool_calls(("skill_view", '{"name":"b"}')), reply("技能不可用"),
+        reply("授权已更新"), reply("私聊回应"),
+    )
+
+    await group(ch, "撤销前的问题")
+    await idle(gateway)
+    first, result = model.requests
+    prompt = first["messages"][0]["content"]
+    assert "- a:" in prompt and "- b:" not in prompt
+    assert "skill_view" in tools(first) and "skill_manage" not in tools(first)
+    assert tool_result(result) == {"error": "Unknown skill"}
+    before = store.current_session("fake:group:g1")
+
+    update_config(home, "group_defaults.skills", [])
+    await gateway._reload()
+    await group(ch, "撤销后的问题")
+    await idle(gateway)
+    updated = model.requests[2]["messages"]
+    assert "- a:" not in updated[0]["content"]
+    assert [message["content"] for message in updated if message["role"] == "user"] == [
+        "[小明] 撤销后的问题",
+    ]
+    assert store.current_session("fake:group:g1").id != before.id
+
+    await ch.inject("受限私聊", user_id="u2", chat_id="private")
+    await idle(gateway)
+    assert tools(model.requests[3]) == {"web_extract"}
+    private = store.current_session("fake:dm:private")
+    assert store.get_session_data(private.id, "skill_grant") is None
 
 
 @pytest.mark.parametrize("has_home", [True, False])

@@ -19,6 +19,28 @@ def library(tmp_path):
     return SkillLibrary(tmp_path, env={}, toolsets=(), platform="win32")
 
 
+def test_with_allowed_filters_every_read(tmp_path, library):
+    make_skill(tmp_path, "a")
+    make_skill(tmp_path, "b")
+    make_skill(tmp_path, "bad", "name: [")
+    limited = library.with_allowed(frozenset({"a"}))
+    skills, broken = limited.scan()
+    assert ([skill.name for skill in skills], broken) == (["a"], [])
+    assert limited.get("b") is None
+    for operation in (limited.read, limited.files):
+        with pytest.raises(SkillError, match="Unknown skill"):
+            operation("b")
+    assert len(library.scan()[0]) == 2
+
+
+def test_create_refuses_name_of_hidden_skill(tmp_path, library):
+    make_skill(tmp_path, "b")
+    content = "---\nname: b\ndescription: x\n---\n"
+    with pytest.raises(SkillError, match="already exists"):
+        library.with_allowed(frozenset()).create("b", content, category="other")
+    assert not (tmp_path / "other" / "b").exists()
+
+
 def test_scan_flat_and_categorized(tmp_path, library):
     flat = make_skill(tmp_path, "z-flat")
     grouped = make_skill(tmp_path, "writing/a-grouped")

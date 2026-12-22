@@ -6,6 +6,7 @@ from pion_agent.admin import run_admin
 from pion_agent.browser import BrowserManager
 from pion_agent.browser import manager as browser_manager
 from pion_agent.config import load_config, update_config
+from pion_agent.identity import Identity
 from pion_agent.tools import build_registry
 
 
@@ -18,16 +19,16 @@ def test_list_shows_owner_and_restricted_state(home, monkeypatch):
     code, output = run_admin(home, ["toolsets", "list"])
     assert code == 0
     header, *rows = output.splitlines()
-    assert header.split() == ["工具集", "主人", "受限用户"]
+    assert header.split() == ["工具集", "主人", "受限用户", "群默认"]
     assert sorted(tuple(row.split()) for row in rows) == sorted(
-        (name, "开", "开" if name == "web" else "关")
+        (name, "开", "开" if name == "web" else "关", "开" if name == "web" else "关")
         for name in build_registry().toolsets()
     )
     chromium.unlink()
     code, output = run_admin(home, ["toolsets", "list"])
     assert code == 0
     reason = "Chromium 可执行文件不存在，请检查 browser.executable_path"
-    assert f"browser\t开\t关\t不可用：{reason}" in output.splitlines()
+    assert f"browser\t开\t关\t关\t不可用：{reason}" in output.splitlines()
 
 
 @pytest.mark.parametrize(("headless", "directory", "paths"), [
@@ -71,11 +72,11 @@ def test_list_checks_playwright_cache_for_matching_revision(
     code, output = run_admin(home, ["toolsets", "list"])
     assert code == 0
     reason = "Chromium 可执行文件不存在，请运行 playwright install chromium"
-    assert f"browser\t开\t关\t不可用：{reason}" in output.splitlines()
+    assert f"browser\t开\t关\t关\t不可用：{reason}" in output.splitlines()
     install("1234")
     code, output = run_admin(home, ["toolsets", "list"])
     assert code == 0
-    assert "browser\t开\t关" in output.splitlines()
+    assert "browser\t开\t关\t关" in output.splitlines()
 
 
 def test_disable_for_owner_writes_explicit_list(home):
@@ -90,6 +91,56 @@ def test_enable_restricted(home):
     config = load_config(home)
     assert set(config.restricted_toolsets) == {"file", "web"}
     assert config.owner_toolsets is None
+
+
+def test_group_default_starts_from_restricted_and_warns(home):
+    update_config(home, "groups", {
+        "fake:configured": {"toolsets": ["skills"]},
+        "fake:covered": {"toolsets": ["skills"], "skills": ["a"]},
+        "fake:without-tools": {"toolsets": ["web"]},
+    })
+    update_config(home, "channels.pion.allow_groups", ["allowlisted"])
+    identity = Identity(home.pairing_dir)
+    code = identity.request_group_code("fake", "approved", "已批准")
+    identity.approve("fake", code)
+
+    status, output = run_admin(home, ["toolsets", "enable", "skills", "--group-default"])
+    assert status == 0
+    config = load_config(home)
+    assert config.group_default_toolsets == ("web", "skills")
+    assert config.restricted_toolsets == ("web",)
+    assert "fake:configured" in output
+    assert "fake:approved" not in output and "pion:allowlisted" not in output
+    assert "fake:covered" not in output and "fake:without-tools" not in output
+
+    status, output = run_admin(home, ["toolsets", "enable", "file", "--group-default"])
+    assert status == 0
+    assert "fake:configured" not in output
+    assert load_config(home).group_default_toolsets == ("web", "skills", "file")
+
+
+def test_group_default_warns_about_approved_groups_that_already_had_skills(home):
+    update_config(home, "tools.restricted", ["skills"])
+    update_config(home, "channels.pion.allow_groups", ["allowlisted"])
+    identity = Identity(home.pairing_dir)
+    code = identity.request_group_code("fake", "approved", "已批准")
+    identity.approve("fake", code)
+    status, output = run_admin(home, ["toolsets", "enable", "file", "--group-default"])
+    assert status == 0
+    assert "fake:approved" in output and "pion:allowlisted" in output
+
+
+def test_disable_group_default_from_restricted_and_preserve_existing_skills(home):
+    update_config(home, "group_defaults.skills", ["a"])
+    assert run_admin(home, ["toolsets", "disable", "web", "--group-default"])[0] == 0
+    config = load_config(home)
+    assert config.group_default_toolsets == ()
+    assert config.group_default_skills == ("a",)
+    assert config.restricted_toolsets == ("web",)
+
+
+def test_group_default_and_restricted_are_mutually_exclusive(home):
+    assert run_admin(home, ["toolsets", "enable", "skills", "--group-default", "--restricted"])[0] != 0
 
 
 def test_unknown_toolset_is_refused(home):

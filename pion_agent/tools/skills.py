@@ -7,6 +7,7 @@ import os
 from pion_agent.approval import SKILL_INSTALL
 from pion_agent.errors import UserFacingError
 from pion_agent.gitio import redact_url
+from pion_agent.grants import skill_grant
 from pion_agent.identity import Role
 from pion_agent.skillhub import (
     apply_install,
@@ -31,11 +32,13 @@ def _library(ctx: ToolContext) -> tuple[SkillLibrary, bool]:
     registry = ctx.services.get("registry")
     has_registry = isinstance(registry, ToolRegistry)
     toolsets = available_toolsets(ctx, registry) if has_registry else ()
+    allowed = skill_grant(ctx.turn, ctx.config)
     if library is not None:
-        return (library.with_toolsets(toolsets) if has_registry else library), True
-    return SkillLibrary(ctx.home.skills_dir, env=os.environ | ctx.secrets, toolsets=toolsets), (
-        has_registry
-    )
+        if has_registry:
+            library = library.with_toolsets(toolsets)
+        return library.with_allowed(allowed), True
+    library = SkillLibrary(ctx.home.skills_dir, env=os.environ | ctx.secrets, toolsets=toolsets)
+    return library.with_allowed(allowed), has_registry
 
 
 def _visible_missing(skill: Skill, check_toolsets: bool) -> list[str]:
@@ -125,11 +128,6 @@ async def _market_action(args: dict, ctx: ToolContext) -> dict:
 
     if ctx.cancel.is_set():
         return {"error": "interrupted"}
-    if ctx.turn.mode == "delegate":
-        return {"error": "委派模式不能安装或更新技能"}
-    approvals = ctx.services.get("approvals")
-    if approvals is None:
-        return {"error": "无法请求主人批准安装或更新技能"}
     install = args["action"] == "install"
     required = "source" if install else "name"
     for key in (required, *(("path", "ref", "skill") if install else ())):
@@ -137,6 +135,16 @@ async def _market_action(args: dict, ctx: ToolContext) -> dict:
             continue
         if not isinstance(args.get(key), str) or not args[key]:
             return {"error": f"{key} 必须是非空字符串"}
+
+    if not install and skill_grant(ctx.turn, ctx.config) is not None:
+        library, _ = _library(ctx)
+        if library.get(args["name"]) is None:
+            return {"error": "Unknown skill"}
+    if ctx.turn.mode == "delegate":
+        return {"error": "委派模式不能安装或更新技能"}
+    approvals = ctx.services.get("approvals")
+    if approvals is None:
+        return {"error": "无法请求主人批准安装或更新技能"}
 
     try:
         if install:
@@ -206,9 +214,13 @@ async def _skill_manage(args: dict, ctx: ToolContext) -> dict:
             return {"error": f"{key} must be a nonempty string"}
 
     library, _ = _library(ctx)
+    note = _NOTE
     try:
         if action == "create":
             directory = library.create(name, args["content"], category=args.get("category")).directory
+            allowed = skill_grant(ctx.turn, ctx.config)
+            if allowed is not None and name not in allowed:
+                note = "已创建技能。此会话需先获得该技能授权才能使用。"
         elif action == "edit":
             directory = library.edit(name, args["content"]).directory
         else:
@@ -227,7 +239,7 @@ async def _skill_manage(args: dict, ctx: ToolContext) -> dict:
     except (SkillError, UserFacingError) as error:
         return {"error": str(error)}
 
-    result = {"ok": True, "name": name, "path": str(directory.absolute()), "note": _NOTE}
+    result = {"ok": True, "name": name, "path": str(directory.absolute()), "note": note}
     if action == "delete":
         result["moved_to"] = str(moved_to.absolute())
     return result

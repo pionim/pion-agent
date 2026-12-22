@@ -1,5 +1,8 @@
 import asyncio
 import json
+import sys
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,8 +11,8 @@ from pion_agent.agent import TurnContext
 from pion_agent.approval import SELF_MODIFY
 from pion_agent.config import Config
 from pion_agent.identity import Role
-from pion_agent.paths import resolve_home
-from pion_agent.tools.files import TOOLS, resolve_path
+from pion_agent.paths import DEFAULT_PROFILE, Home, resolve_home
+from pion_agent.tools.files import TOOLS, _mutate, _ProtectedPaths
 from pion_agent.tools.registry import ToolContext, ToolRegistry
 
 
@@ -41,6 +44,125 @@ def sample(tmp_path):
     path = tmp_path / "sample.txt"
     path.write_text("one\ntwo\nthree\nfour\n")
     return path
+
+
+@pytest.fixture
+def limited(ctx, home):
+    from test_skills import make_skill
+
+    for name in ("a", "b"):
+        make_skill(home.skills_dir, name)
+    ctx.config = replace(ctx.config, dm_skills={"local:chat": ("a",)})
+    return home.skills_dir
+
+
+async def test_read_is_limited_to_granted_skills(call, limited, home, tmp_path):
+    from test_skills import make_skill
+
+    permitted = limited / "a" / "SKILL.md"
+    assert "使用说明" in (await call("read_file", path=str(permitted)))["content"]
+    assert "使用说明" in (await call("read_file", path=str(permitted.relative_to(tmp_path))))["content"]
+    hidden = limited / "b" / "SKILL.md"
+    (tmp_path / "link").symlink_to(hidden)
+    (limited / "a" / "leak").symlink_to(hidden)
+    other = make_skill(home.base_root / "profiles" / "work" / "skills", "a")
+    archived = make_skill(limited, ".trash/a")
+    denied = [
+        limited, limited / "b", hidden, limited / "missing",
+        hidden.relative_to(tmp_path), limited / "a" / ".." / "b" / "SKILL.md",
+        tmp_path / "link", limited / "a" / "leak", other / "SKILL.md", archived / "SKILL.md",
+        home.root / "SKILLS" / "B" / "SKILL.md",
+    ]
+    errors = {(await call("read_file", path=str(path)))["error"] for path in denied}
+    assert len(errors) == 1
+    assert (await call("read_file", path=str(permitted.parent)))["entries"] == ["SKILL.md"]
+
+
+def test_protected_skill_root_handles_case_and_unicode_normalization(tmp_path):
+    home = Home(tmp_path / "café", DEFAULT_PROFILE)
+    alias = tmp_path / "CAFE\u0301" / "SKILLS" / "hidden" / "SKILL.md"
+    assert _ProtectedPaths(home, frozenset()).classify(alias) == "skill"
+    assert _ProtectedPaths(home).classify(alias) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+async def test_skill_volume_aliases_cannot_read_write_or_search(call, limited, tmp_path):
+    hidden = limited / "b" / "SKILL.md"
+    volume = Path("/System/Volumes/Data")
+    alternate_root = volume / limited.relative_to("/")
+    alternate = alternate_root / "b" / "SKILL.md"
+    assert alternate.samefile(hidden)
+    link = tmp_path / "alternate"
+    link.symlink_to(alternate)
+    info = hidden.stat()
+    inode_alias = Path(f"/.vol/{info.st_dev}/{info.st_ino}")
+    for path in (alternate, link, inode_alias):
+        assert "error" in await call("read_file", path=str(path))
+        assert "error" in await call("search_files", path=str(path), pattern="使用说明")
+        assert "error" in await call("write_file", path=str(path), content="changed")
+        assert "error" in await call("patch", path=str(path), old_string="使用说明", new_string="changed")
+    assert "error" in await call("write_file", path=str(alternate.parent / "new.md"), content="x")
+    assert not (hidden.parent / "new.md").exists()
+    result = await call("search_files", path=str(alternate_root), pattern="使用说明")
+    assert [match["path"] for match in result["matches"]] == ["a/SKILL.md"]
+    assert "使用说明" in hidden.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("profile", ["default", "work"])
+async def test_skill_source_cache_is_hidden(call, limited, home, profile):
+    root = home.root if profile == "default" else home.base_root / "profiles" / profile
+    cached = root / "cache" / "skill-sources" / "entry" / "SKILL.md"
+    cached.parent.mkdir(parents=True)
+    cached.write_text("cached skill", encoding="utf-8")
+    assert "error" in await call("read_file", path=str(cached))
+    assert "error" in await call("search_files", path=str(cached.parent), pattern="cached skill")
+    assert (await call("search_files", path=str(root), pattern="cached skill"))["matches"] == []
+
+
+def test_non_default_profile_cannot_read_default_skill(home):
+    from test_skills import make_skill
+
+    default = make_skill(home.skills_dir, "a") / "SKILL.md"
+    work = Home(home.base_root / "profiles" / "work", "work")
+    make_skill(work.skills_dir, "a")
+    assert _ProtectedPaths(work, frozenset({"a"})).classify(default) == "skill"
+
+
+def test_write_recheck_denies_granted_skill(ctx, limited):
+    path = limited / "a" / "new.md"
+    result = _mutate(path, path.resolve(), {"content": "changed"}, ctx, "write_file", None)
+    assert "error" in result
+    assert not path.exists()
+
+
+async def test_hidden_lexical_skill_path_is_denied_even_if_symlink_points_out(call, limited, sample):
+    alias = limited / "b" / "outside.txt"
+    alias.symlink_to(sample)
+    assert "error" in await call("read_file", path=str(alias))
+
+
+async def test_search_skips_ungranted_skills(call, limited, home):
+    (limited / "a" / "leak").symlink_to(limited / "b" / "SKILL.md")
+    result = await call("search_files", path=str(home.root), pattern="使用说明")
+    assert [match["path"] for match in result["matches"]] == ["skills/a/SKILL.md"]
+    result = await call("search_files", path=str(limited), pattern="*", target="files")
+    assert result["files"] == ["a/SKILL.md"]
+    assert "error" in await call("search_files", path=str(limited / "b"), pattern="x")
+
+
+async def test_writes_into_skills_are_refused(call, limited, home, tmp_path):
+    alias = tmp_path / "skill-link"
+    alias.symlink_to(limited / "a", target_is_directory=True)
+    other = home.base_root / "profiles" / "future" / "skills" / "a"
+    for directory in (limited / "a", limited / "b", home.root / "SKILLS" / "a", alias, other):
+        result = await call("write_file", path=str(directory / "new.md"), content="x")
+        assert "error" in result
+        assert not (directory / "new.md").exists()
+    result = await call(
+        "patch", path=str(limited / "a" / "SKILL.md"), old_string="使用说明", new_string="changed",
+    )
+    assert "error" in result
+    assert "使用说明" in (limited / "a" / "SKILL.md").read_text(encoding="utf-8")
 
 
 async def test_read_numbers_lines(call, sample):
@@ -94,9 +216,8 @@ async def test_read_missing_file_is_error(call):
     assert (await call("read_file", path="missing"))["error"]
 
 
-async def test_tilde_and_relative_paths(ctx, call, sample, monkeypatch):
+async def test_tilde_and_relative_paths(call, sample, monkeypatch):
     monkeypatch.setenv("HOME", str(sample.parent))
-    assert resolve_path(sample.name, ctx) == resolve_path(f"~/{sample.name}", ctx) == sample
     assert await call("read_file", path=f"~/{sample.name}") == await call(
         "read_file", path=sample.name,
     )
@@ -187,6 +308,26 @@ async def test_search_skips_vcs_and_binary(call, sample):
     assert (await call("search_files", pattern="*.txt", target="files"))["files"] == [sample.name]
 
 
+@pytest.mark.parametrize("obstacle", ["loop", "long-target", "no-execute"])
+async def test_search_continues_past_unusable_entries(call, sample, obstacle):
+    blocker = sample.parent / "blocker"
+    if obstacle == "no-execute":
+        blocker.mkdir()
+        (blocker / "child.txt").write_text("two", encoding="utf-8")
+        blocker.chmod(0o600)
+    else:
+        blocker.symlink_to(blocker.name if obstacle == "loop" else "x" * 300)
+    try:
+        assert await call("search_files", pattern="two") == {
+            "matches": [{"path": sample.name, "line": 2, "text": "two"}],
+            "total_count": 1,
+            "truncated": False,
+        }
+    finally:
+        if obstacle == "no-execute":
+            blocker.chmod(0o700)
+
+
 async def test_search_invalid_regex(call):
     assert (await call("search_files", pattern="["))["error"]
 
@@ -228,6 +369,98 @@ async def test_search_never_returns_env_contents(call, ctx, tmp_path):
     assert (await call("search_files", pattern="token"))["matches"] == []
     files = (await call("search_files", pattern="*", target="files"))["files"]
     assert files == []
+
+
+async def test_env_identity_is_protected_under_another_name(call, ctx, tmp_path):
+    ctx.home.env_file.write_text("TOKEN=hidden", encoding="utf-8")
+    alias = tmp_path / "different-name"
+    alias.hardlink_to(ctx.home.env_file)
+    assert await call("read_file", path=str(alias)) == SECRET_ERROR
+    assert await call("write_file", path=str(alias), content="changed") == SECRET_ERROR
+    assert (await call("search_files", path=str(tmp_path), pattern="TOKEN"))["matches"] == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+async def test_env_is_hidden_from_alternate_volume_search(call, ctx):
+    ctx.home.env_file.write_text("TOKEN=hidden", encoding="utf-8")
+    root = Path("/System/Volumes/Data") / ctx.home.root.relative_to("/")
+    assert root.samefile(ctx.home.root)
+    aliases = [root / ".env"]
+    if (ctx.home.root / ".ENV").exists():
+        aliases.append(ctx.home.root / ".ENV")
+    for alias in aliases:
+        assert await call("read_file", path=str(alias)) == SECRET_ERROR
+        assert await call("search_files", path=str(alias), pattern="TOKEN") == SECRET_ERROR
+    assert (await call("search_files", path=str(root), pattern="TOKEN"))["matches"] == []
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+async def test_writes_through_volume_alias_require_approval(call, ctx):
+    root = Path("/System/Volumes/Data") / ctx.home.root.relative_to("/")
+    ctx.home.config_file.write_text("old", encoding="utf-8")
+    ctx.services["approvals"].check.return_value = False
+    config = root / ctx.home.config_file.name
+    pairing = root / "pairing" / "new"
+    assert (await call("patch", path=str(config), old_string="old", new_string="new"))["status"] == "denied"
+    assert (await call("write_file", path=str(pairing), content="new"))["status"] == "denied"
+    assert ctx.home.config_file.read_text(encoding="utf-8") == "old"
+    assert not (ctx.home.pairing_dir / "new").exists()
+
+
+@pytest.mark.parametrize("relative", ["pairing", "cron", "plugins", "kanban"])
+async def test_missing_guarded_directory_blocks_case_variant(call, ctx, relative):
+    root = ctx.home.root / relative
+    if root.exists():
+        root.rmdir()
+    ctx.services["approvals"].check.return_value = False
+    path = ctx.home.root / relative.capitalize() / "new.json"
+    assert (await call("write_file", path=str(path), content="new")).get("status") == "denied"
+    assert not root.exists() and not path.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+@pytest.mark.parametrize("relative", [
+    "pairing", "cron", "plugins", "kanban", "skills", "profiles/future/skills", "cache/skill-sources",
+])
+async def test_missing_protected_directory_blocks_alias_and_dangling_link(call, ctx, tmp_path, relative):
+    root = ctx.home.root / relative
+    if root.exists():
+        root.rmdir()
+    volume = Path("/System/Volumes/Data") / ctx.home.root.relative_to("/")
+    assert volume.samefile(ctx.home.root)
+    alternate = volume / relative
+    alias = tmp_path / "dangling"
+    alias.symlink_to(alternate, target_is_directory=True)
+    skill_path = relative.startswith(("skills", "profiles/", "cache/"))
+    ctx.config = replace(ctx.config, dm_skills={"local:chat": ()})
+    ctx.services["approvals"].check.return_value = False
+    for path in (alternate, alias):
+        result = await call("write_file", path=str(path / "new.json"), content="new")
+        if skill_path:
+            assert result == {"error": "无法访问此技能路径"}
+        else:
+            assert result.get("status") == "denied"
+        assert not root.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+async def test_missing_secret_file_is_protected_through_alias(call, ctx):
+    assert not ctx.home.env_file.exists()
+    alias = Path("/System/Volumes/Data") / ctx.home.env_file.relative_to("/")
+    assert alias.parent.samefile(ctx.home.env_file.parent)
+    assert await call("write_file", path=str(alias), content="TOKEN=hidden") == SECRET_ERROR
+    assert not ctx.home.env_file.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+async def test_existing_kanban_root_requires_approval_through_alias(call, ctx):
+    root = ctx.home.kanban_dir
+    root.mkdir(exist_ok=True)
+    alias = Path("/System/Volumes/Data") / root.relative_to("/")
+    assert alias.samefile(root)
+    ctx.services["approvals"].check.return_value = False
+    assert (await call("write_file", path=str(alias / "new"), content="x")).get("status") == "denied"
+    assert not (root / "new").exists()
 
 
 async def test_writing_config_requires_self_modify_approval(call, ctx):

@@ -324,7 +324,7 @@ def test_documented_yaml_config_blocks_have_no_unknown_keys(home):
 
 def _config_leaf_paths(value, path=""):
     named_maps = {
-        "providers", "providers.<名字>.models", "mcp_servers", "groups",
+        "providers", "providers.<名字>.models", "mcp_servers", "groups", "dms",
         "plugins.config", "plugins.config.<名字>",
         "mcp_servers.<名字>.headers", "mcp_servers.<名字>.env",
     }

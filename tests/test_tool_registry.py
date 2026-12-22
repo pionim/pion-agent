@@ -13,6 +13,7 @@ from pion_agent.tools.registry import (
     ToolContext,
     ToolRegistry,
     toolsets_for,
+    toolsets_for_turn,
 )
 
 ALLOWED = frozenset({"web"})
@@ -197,3 +198,13 @@ def test_restricted_defaults_to_web_only(roles_registry):
 def test_unknown_role_gets_nothing(roles_registry):
     registry, config = roles_registry
     assert toolsets_for(Role.UNKNOWN, config, registry) == frozenset()
+
+
+def test_group_default_toolsets_do_not_widen_dms(roles_registry):
+    registry, base = roles_registry
+    config = replace(base, has_group_defaults=True, group_default_toolsets=("terminal",))
+    group = TurnContext("c:group:g", "c", "g", Role.RESTRICTED, "访客", chat_kind="group")
+    dm = TurnContext("c:dm:u", "c", "u", Role.RESTRICTED, "访客")
+    assert toolsets_for_turn(group, config, registry) == {"terminal"}
+    assert toolsets_for_turn(dm, config, registry) == {"web"}
+    assert toolsets_for_turn(replace(dm, role=Role.OWNER), config, registry) == {"web", "terminal"}

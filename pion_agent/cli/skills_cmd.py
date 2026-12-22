@@ -40,6 +40,8 @@ from pion_agent.tools.registry import (
 
 
 def register(commands) -> None:
+    from pion_agent.cli import skill_grants
+
     parser = commands.add_parser("skills", help="搜索和管理技能")
     subcommands = parser.add_subparsers(dest="skills_command", title="子命令", required=True)
     subcommands.add_parser("list", help="列出技能与缺失条件")
@@ -68,6 +70,7 @@ def register(commands) -> None:
     actions.add_parser("list", help="列出技能源")
     _target_arguments(actions.add_parser("add", help="添加技能源"))
     actions.add_parser("remove", help="移除技能源").add_argument("name", metavar="名字")
+    skill_grants.register(subcommands)
 
 
 def _target_arguments(parser) -> None:
@@ -79,6 +82,10 @@ def _target_arguments(parser) -> None:
 
 def run(args, home: Home) -> int:
     action = args.skills_command
+    if action == "grant":
+        from pion_agent.cli import skill_grants
+
+        return skill_grants.run(args, home, out=sys.stdout)
     if action == "list":
         return _list(home)
     if action == "sources":

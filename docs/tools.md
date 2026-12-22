@@ -60,7 +60,7 @@
 
 ## 内置工具集
 
-默认列表示工具集的角色许可。已批准的群默认继承受限列表，主人私聊默认允许全部已登记工具集。运行模式和工具自己的可用性条件还会继续收窄范围。
+默认列表示工具集的角色许可。已批准的群依次查找 `groups.<渠道:chat_id>.toolsets`、`group_defaults.toolsets` 和 `tools.restricted`，采用第一份已设置的列表。主人私聊默认允许全部已登记工具集。运行模式和工具自己的可用性条件还会继续收窄范围。
 
 | 工具集 | 工具 | 默认许可 |
 | --- | --- | --- |
@@ -88,8 +88,20 @@
 pion-agent toolsets list
 pion-agent toolsets disable terminal
 pion-agent toolsets enable session_search --restricted
+pion-agent toolsets enable skills --group-default
+pion-agent toolsets disable terminal --group-default
 ```
 
-`tools.owner` 与 `tools.restricted` 在 [配置文件](config.md) 中保存工具集名列表。空列表禁用该角色的所有工具集；群可用 `groups.<名字>.toolsets` 单独设置。
-CLI 的工具集列表由内置注册表生成。运行时的插件和 MCP 工具集可在配置中用实际工具集名声明。
+`toolsets list` 显示主人、受限用户和群默认的工具集状态。首次写入 `group_defaults.toolsets` 时以 `tools.restricted` 为起点，并提示将失去技能的已配置或已批准群。`--group-default` 与 `--restricted` 分别修改不同的范围，每次只能选一个。批准群配对码后，命令会显示该群生效的工具集和技能清单。
+
+空列表禁用目标范围的所有工具集。运行时的插件和 MCP 工具集可在配置中用实际工具集名声明。[工具集配置](config.md)
+
 各运行模式的排除项见 [架构](architecture.md)。
+
+## 技能路径和授权边界
+
+技能清单有限时，`read_file`、`search_files`、`vision_analyze` 和 `send_message` 附件在访问技能文件时，只允许读取当前 profile 中获授权的技能目录。搜索跳过清单外技能路径，`write_file` 和 `patch` 拒绝写入技能目录。其他 profile 的 `skills/` 和回收目录 `skills/.trash/` 也受保护。各 profile 的 `cache/skill-sources/` 保存技能源副本，清单有限的会话无法访问。路径检查同时考虑原路径、解析结果和文件身份。
+
+带 `terminal`、`code_execution`、`browser`、插件或 MCP 工具的会话可能通过独立路径读取技能，技能清单无法强制约束这些工具。终端对自我修改命令的批准依靠静态文本识别，属于尽力拦截。Agent 经终端执行匹配到的 `skills grant` 或 `toolsets` 写操作时，仍须主人批准。
+
+技能目录以外的现有硬链接，以及单独绑定挂载到别处的技能子目录，其中的文件仍可能被读取。主人使用 `dir:` 将看板工作区设在技能目录或其父目录时，`save_artifacts` 可能复制技能文件。[技能授权和继承规则](skills.md#会话技能授权)

@@ -9,6 +9,8 @@ from pion_agent.config import redaction_values
 from pion_agent.cron.jobs import NO_DELIVERY, JobStore, Origin, Run
 from pion_agent.cron.schedule import parse_schedule
 from pion_agent.errors import UserFacingError
+from pion_agent.grants import chat_grant
+from pion_agent.identity import Role
 from pion_agent.store import Store
 from pion_agent.tools.cron import (
     NO_JOB,
@@ -151,6 +153,10 @@ def run(args, home, config, identity, out=sys.stdout) -> int:
                 deliver=_target(args.deliver, config, identity), now=now,
             )
             print(_line(format_job(job, tz=tz)), file=out)
+            if args.skill:
+                allowed, _ = chat_grant(config, "dm", "local", "local", Role.OWNER)
+                if allowed is not None and (ungranted := sorted(set(args.skill) - allowed)):
+                    print("本机定时任务未授权这些技能：" + "、".join(ungranted), file=out)
             if args.deliver is None and job.deliver == NO_DELIVERY:
                 print(
                     f"没有主对话，结果只记入运行记录，可用 pion-agent cron show {job.id} 查看。",

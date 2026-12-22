@@ -23,12 +23,14 @@ from pion_agent.channels.feishu.source import _INSTALL_HINT
 from pion_agent.channels.pion.client import BotAPIError
 from pion_agent.cli import service_cmd
 from pion_agent.cli.mcp_cmd import child_environment
+from pion_agent.cli.skill_grants import _role_for_dm, toolset_enable_hint
 from pion_agent.cli.skills_cmd import offline_owner_toolsets
 from pion_agent.cli.update_cmd import doctor_line
 from pion_agent.config import (
     Config,
     ResolvedModel,
     chat_context_window,
+    group_toolsets_for,
     load_config,
     load_env_file,
     load_secrets,
@@ -41,6 +43,12 @@ from pion_agent.console.transport import SocketBackend, gateway_running
 from pion_agent.cron.jobs import JobStore
 from pion_agent.errors import UserFacingError
 from pion_agent.gateway import CommandTable
+from pion_agent.grants import (
+    chat_grant,
+    groups_losing_skills,
+    known_group_keys,
+    unenforceable,
+)
 from pion_agent.hooks import HookBus
 from pion_agent.identity import Identity, Role
 from pion_agent.kanban import boards
@@ -59,7 +67,13 @@ from pion_agent.profiles import list_profiles
 from pion_agent.skillhub import Records
 from pion_agent.skills import SkillLibrary
 from pion_agent.tools import build_registry
-from pion_agent.tools.registry import ToolContext, ToolRegistry, toolsets_for
+from pion_agent.tools.registry import (
+    MODE_EXCLUDED,
+    ToolContext,
+    ToolRegistry,
+    configured_mcp_toolsets,
+    toolsets_for,
+)
 
 if TYPE_CHECKING:
     from pion_agent.cli.main import Runtime
@@ -127,6 +141,100 @@ def _tool_diagnostics(
     return lines
 
 
+def _grant_diagnostics(home: Home, config: Config, library: SkillLibrary, registry: ToolRegistry) -> list[str]:
+    if (
+        config.skills_allow is None and config.skills_subagent is None
+        and not config.has_group_defaults and config.group_default_skills is None
+        and not config.group_skills and not config.dm_skills
+    ):
+        return []
+
+    identity = Identity(home.pairing_dir)
+    try:
+        approved = identity.approved_groups()
+    except UserFacingError:
+        # 主人身份检查已报告无法读取配对状态。
+        approved = []
+        identity = None
+    configured_groups = set(config.raw.get("groups", {}))
+    group_keys = known_group_keys(config, approved)
+
+    builtin = set(registry.toolsets())
+    registered = builtin | configured_mcp_toolsets(config)
+    owner = registered if config.owner_toolsets is None else set(config.owner_toolsets)
+    restricted = set(config.restricted_toolsets)
+    targets = [
+        ("受限私聊默认", config.skills_allow, restricted, "--restricted", None),
+        ("skills.subagent", config.skills_subagent, owner - MODE_EXCLUDED["kanban"], "", None),
+    ]
+    labels = {key: f"groups.{key}" if key in configured_groups else f"群 {key}" for key in group_keys}
+    inherited = {"group_defaults": [], "global": []}
+    has_default_group = False
+    for key in sorted(group_keys):
+        channel, _, chat_id = key.partition(":")
+        if not channel or not chat_id:
+            continue
+        names, source = chat_grant(config, "group", channel, chat_id, Role.RESTRICTED)
+        if source == "group_defaults":
+            has_default_group = True
+        if source in inherited and key not in config.group_toolsets:
+            inherited[source].append(key)
+            continue
+        tools = set(group_toolsets_for(config, channel, chat_id))
+        targets.append((labels[key], names, tools, "", key))
+    default_tools = restricted if config.group_default_toolsets is None else set(config.group_default_toolsets)
+    for source, names in (("group_defaults", config.group_default_skills), ("global", config.skills_allow)):
+        keys = inherited[source]
+        if keys:
+            group_key = keys[0] if len(keys) == 1 else None
+            targets.append(("、".join(labels[key] for key in keys),
+                            names, default_tools, "--group-default", group_key))
+    if not has_default_group:
+        targets.append(("group_defaults", config.group_default_skills, default_tools, "--group-default", None))
+    for key in sorted(config.dm_skills):
+        channel, _, chat_id = key.partition(":")
+        if not channel or not chat_id:
+            continue
+        role = _role_for_dm(identity, channel, chat_id) if identity is not None else Role.RESTRICTED
+        names, _ = chat_grant(config, "dm", channel, chat_id, role)
+        tools, flag = (owner, "") if role is Role.OWNER else (restricted, "--restricted")
+        targets.append((f"dms.{key}", names, tools, flag, None))
+
+    skills, _ = library.with_toolsets(()).scan()
+    required = {
+        skill.name: {item.removeprefix("toolset: ") for item in skill.missing if item.startswith("toolset: ")}
+        for skill in skills
+    }
+    lines = []
+    installed_checks = [
+        ("skills.allow", config.skills_allow),
+        ("skills.subagent", config.skills_subagent),
+        ("group_defaults.skills", config.group_default_skills),
+        *((f"groups.{key}", names) for key, names in sorted(config.group_skills.items())),
+        *((f"dms.{key}", names) for key, names in sorted(config.dm_skills.items())),
+    ]
+    for label, names in installed_checks:
+        if names is not None and "*" not in names and (missing := sorted(set(names) - required.keys())):
+            lines.append(f"! {label}：没有安装：{'、'.join(missing)}")
+    for label, names, tools, flag, group_key in targets:
+        if names is None or "*" in names:
+            continue
+        if names and "skills" not in tools:
+            lines.append(f"! {label}：未启用 skills 工具集，清单不会生效。")
+        if unsafe := unenforceable(tools, builtin):
+            lines.append(f"! {label}：这些工具集无法强制执行技能授权：{'、'.join(unsafe)}")
+        for name in sorted(set(names) & required.keys()):
+            for tool in sorted(required[name] - (tools & registered)):
+                detail = f"! {label}：技能 {name} 缺少 toolset: {tool}"
+                if tool in registered:
+                    detail += f"。{toolset_enable_hint(home, config, tool, flag=flag, group_key=group_key)}"
+                lines.append(detail)
+    if affected := groups_losing_skills(config, group_keys):
+        affected_labels = "、".join(labels[key] for key in affected)
+        lines.append(f"! {affected_labels}：group_defaults 已设置，且无技能清单覆盖，这些群看不到技能。")
+    return lines
+
+
 def _memory_skill_diagnostics(
     home: Home, config: Config, secrets: dict[str, str], registry: ToolRegistry,
 ) -> list[str]:
@@ -156,6 +264,7 @@ def _memory_skill_diagnostics(
     for item in broken:
         path = item.directory.relative_to(library.root)
         lines.append(f"✗ 无法加载技能 {path}：{item.reason}")
+    lines.extend(_grant_diagnostics(home, config, library, registry))
 
     try:
         with closing(sqlite3.connect(":memory:")) as db:

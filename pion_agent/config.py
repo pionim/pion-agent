@@ -199,6 +199,20 @@ class Config:
     kanban_notify_interval: int = 10
     unknown_keys: tuple[str, ...] = field(default=(), repr=False)
     language: Lang | None = None
+    skills_allow: tuple[str, ...] | None = None
+    skills_subagent: tuple[str, ...] | None = None
+    has_group_defaults: bool = False
+    group_default_toolsets: tuple[str, ...] | None = None
+    group_default_skills: tuple[str, ...] | None = None
+    group_skills: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    dm_skills: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def group_toolsets_for(config: Config, channel: str, chat_id: str) -> tuple[str, ...]:
+    default = config.group_default_toolsets
+    if default is None:
+        default = config.restricted_toolsets
+    return config.group_toolsets.get(f"{channel}:{chat_id}", default)
 
 
 # 与解析器同步，由配置参考中的完整示例校验。None 键表示用户自定义的名字。
@@ -226,7 +240,9 @@ _CONFIG_KEYS = {
     "home_chat": dict.fromkeys(("channel", "chat_id")),
     "agent": dict.fromkeys(("max_iterations", "show_reasoning")),
     "tools": dict.fromkeys(("owner", "restricted")),
-    "groups": {None: {"toolsets": None}},
+    "groups": {None: {"toolsets": None, "skills": None}},
+    "group_defaults": dict.fromkeys(("toolsets", "skills")),
+    "dms": {None: {"skills": None}},
     "approvals": dict.fromkeys(("mode", "timeout_seconds", "always_allow")),
     "terminal": dict.fromkeys(("cwd", "timeout", "max_timeout")),
     "web": {
@@ -256,7 +272,11 @@ _CONFIG_KEYS = {
     "code_execution": dict.fromkeys(("timeout", "max_tool_calls", "max_output_chars")),
     "hooks": {"timeout": None},
     "plugins": dict.fromkeys(("enabled", "config")),
-    "skills": {"sources": [dict.fromkeys(("name", "repo", "path", "ref"))]},
+    "skills": {
+        "sources": [dict.fromkeys(("name", "repo", "path", "ref"))],
+        "allow": None,
+        "subagent": None,
+    },
     "mcp_servers": None,  # parse_mcp_servers 已拒绝未知键。
 }
 
@@ -343,6 +363,12 @@ def _string_list(value: Any, path: str) -> tuple[str, ...]:
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise UserFacingError(f"{path} 必须是字符串列表")
     return tuple(value)
+
+
+def _optional_string_list(section: dict, key: str, parent: str) -> tuple[str, ...] | None:
+    if key not in section:
+        return None
+    return _string_list(section[key], f"{parent}.{key}")
 
 
 def _boolean(value: Any, path: str) -> bool:
@@ -632,14 +658,33 @@ def load_config(home: Home) -> Config:
             _string(chat.get("chat_id"), "home_chat.chat_id"),
         )
     groups = _section(raw, "groups")
+    has_group_defaults = "group_defaults" in raw
+    group_defaults = _section(raw, "group_defaults") if raw.get("group_defaults") is not None else {}
+    skills = _section(raw, "skills")
     group_toolsets = {}
+    group_skills = {}
     for name, value in groups.items():
         path = f"groups.{name}"
         group = _mapping(value, path)
         if "toolsets" in group:
             group_toolsets[name] = _string_list(group["toolsets"], f"{path}.toolsets")
+        if "skills" in group:
+            group_skills[name] = _string_list(group["skills"], f"{path}.skills")
+    dm_skills = {}
+    for name, value in _section(raw, "dms").items():
+        path = f"dms.{name}"
+        dm = _mapping(value, path)
+        if "skills" in dm:
+            dm_skills[name] = _string_list(dm["skills"], f"{path}.skills")
     return Config(
         skill_sources=_skill_sources(raw),
+        skills_allow=_optional_string_list(skills, "allow", "skills"),
+        skills_subagent=_optional_string_list(skills, "subagent", "skills"),
+        has_group_defaults=has_group_defaults,
+        group_default_toolsets=_optional_string_list(group_defaults, "toolsets", "group_defaults"),
+        group_default_skills=_optional_string_list(group_defaults, "skills", "group_defaults"),
+        group_skills=group_skills,
+        dm_skills=dm_skills,
         kanban_dispatch=_boolean(
             kanban.get("dispatch_in_gateway", home.profile == DEFAULT_PROFILE), "kanban.dispatch_in_gateway",
         ),
@@ -894,6 +939,45 @@ def update_config(home: Home, path: str, value: Any, *, expected: Any = _UNCONDI
         raise UserFacingError(f"{path} 已被其他操作修改")
     parent[key] = value
     _write_config(home, raw)
+
+
+def set_skill_grant(home: Home, scope: str, key: str | None, names: list[str] | None) -> None:
+    raw = _read_config(home)
+    if scope in ("group", "dm"):
+        if key is None:
+            raise UserFacingError("请指定渠道:chat_id")
+        section_name = "groups" if scope == "group" else "dms"
+        section = _section(raw, section_name).copy()
+        entry = _section(section, key, f"{section_name}.").copy()
+        if names is None:
+            entry.pop("skills", None)
+        else:
+            entry["skills"] = names
+        if entry:
+            section[key] = entry
+        else:
+            section.pop(key, None)
+    else:
+        section_name, field_name = {
+            "global": ("skills", "allow"),
+            "subagent": ("skills", "subagent"),
+            "group-default": ("group_defaults", "skills"),
+        }[scope]
+        section = (
+            {} if section_name == "group_defaults" and raw.get(section_name) is None
+            else _section(raw, section_name).copy()
+        )
+        if names is None:
+            section.pop(field_name, None)
+        else:
+            section[field_name] = names
+    if section_name == "group_defaults" and not section:
+        if section_name in raw:
+            raw.pop(section_name)
+            _write_config(home, raw)
+    elif section or section_name in raw:
+        raw[section_name] = section
+        _write_config(home, raw)
 
 
 def select_model(home: Home, target: str, ref: ModelRef) -> None:

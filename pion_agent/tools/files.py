@@ -14,14 +14,18 @@ from itertools import islice
 from pathlib import Path
 from threading import Lock
 from typing import Literal
+from unicodedata import normalize
 
 from pion_agent.approval import SELF_MODIFY, ApprovalManager
 from pion_agent.errors import UserFacingError
+from pion_agent.grants import skill_grant
 from pion_agent.paths import DEFAULT_PROFILE, Home
 from pion_agent.service import service_spec
+from pion_agent.skills import SkillLibrary
 from pion_agent.tools.registry import MAX_RESULT_CHARS, Tool, ToolContext
 
 _SECRET_ERROR = "Access to the agent's secrets file is not allowed"
+SKILL_PATH_ERROR = "无法访问此技能路径"
 _MAX_LINES = 2000
 _MAX_LINE_CHARS = 2000
 _MAX_SEARCH_SIZE = 5 * 1024 * 1024
@@ -38,21 +42,58 @@ def _absolute_path(raw: str, ctx: ToolContext) -> Path:
     return path.absolute()
 
 
-def resolve_path(raw: str, ctx: ToolContext) -> Path:
-    return _absolute_path(raw, ctx).resolve()
+def _folded_parts(path: Path) -> tuple[str, ...]:
+    return tuple(normalize("NFC", part).casefold() for part in path.parts)
+
+
+def _identity(path: Path) -> tuple[int, int] | None:
+    try:
+        metadata = path.stat()
+    except OSError:
+        return None
+    return metadata.st_dev, metadata.st_ino
+
+
+def _identities(paths: set[Path]) -> set[tuple[int, int]]:
+    return {identity for path in paths if (identity := _identity(path)) is not None}
+
+
+class _PathRoots:
+    def __init__(self, paths: set[Path]):
+        self.prefixes = {_folded_parts(path) for path in paths}
+        self.anchors: dict[tuple[int, int], set[tuple[str, ...]]] = {}
+        for path in paths:
+            parts = _folded_parts(path)
+            for depth, ancestor in enumerate((path, *path.parents)):
+                if (identity := _identity(ancestor)) is not None:
+                    self.anchors.setdefault(identity, set()).add(parts[len(parts) - depth:])
+                    break
+
+    def matches(self, lineage: list[tuple[Path, tuple[int, int] | None]]) -> set[int]:
+        parts = _folded_parts(lineage[0][0])
+        matches = set()
+        for index, (_, identity) in enumerate(lineage):
+            length = len(parts) - index
+            if parts[:length] in self.prefixes:
+                matches.add(index)
+            if identity is not None:
+                for suffix in self.anchors.get(identity, ()):
+                    if parts[length:length + len(suffix)] == suffix:
+                        matches.add(index - len(suffix))
+        return matches
 
 
 class _ProtectedPaths:
-    def __init__(self, home: Home):
+    def __init__(self, home: Home, grant: frozenset[str] | None = None):
         base = home.base_root
         homes = [home, Home(base, DEFAULT_PROFILE)]
         homes.extend(Home(path, path.name) for path in (base / "profiles").glob("*")
                      if path.is_dir())
-        self.secrets = self._paths(
+        secrets = self._paths(
             path for profile in homes
             for path in (profile.env_file, profile.browser_state_file)
         )
-        self.guarded = self._paths(
+        guarded = self._paths(
             path for profile in homes
             for path in (profile.config_file, profile.root / "approvals.log")
         )
@@ -69,37 +110,101 @@ class _ProtectedPaths:
             except UserFacingError:
                 # 忽略 profiles 目录中不符合 profile 命名规则的目录。
                 continue
-        self.guarded.update(self._paths(iter(protected_files)))
-        self.kanban_dirs = self._paths(iter((home.kanban_dir,)))
-        self.guarded_dirs = self._paths(
+        guarded.update(self._paths(iter(protected_files)))
+        self.kanban_dirs = _PathRoots(self._paths(iter((home.kanban_dir,))))
+        self.guarded_dirs = _PathRoots(self._paths(
             path for profile in homes
             for path in (profile.pairing_dir, profile.cron_dir, profile.plugins_dir)
-        )
+        ))
+        self.secret_entries = _PathRoots(secrets)
+        self.guarded_entries = _PathRoots(guarded)
+        self.skill_roots = set()
+        if grant is not None:
+            self.skill_roots = self._paths(iter((home.skills_dir,)))
+            other_skill_roots = self._paths(
+                profile.skills_dir for profile in homes if profile.root != home.root
+            )
+            caches = self._paths(profile.cache_dir / "skill-sources" for profile in homes)
+            self.denied_skills = _PathRoots(other_skill_roots | caches)
+            profile_roots = self._paths(iter((base / "profiles",)))
+            self.profiles = _PathRoots(profile_roots)
+            self.current_skills = _PathRoots(self.skill_roots)
+            skills, _ = SkillLibrary(home.skills_dir, env={}, toolsets=()).with_allowed(grant).scan()
+            self.allowed_skills = self._paths(skill.directory for skill in skills)
+            self.allowed_skill_ids = _identities(self.allowed_skills)
+            self.allowed_skill_relatives = {skill.directory.relative_to(home.skills_dir) for skill in skills}
 
     @staticmethod
     def _paths(paths: Iterator[Path]) -> set[Path]:
         return {candidate for path in paths for candidate in (path.absolute(), path.resolve())}
 
-    def classify(self, path: Path) -> Literal["secret", "guarded"] | None:
-        candidates = (Path(os.path.abspath(path)), path.resolve())
-        if any(candidate in self.secrets for candidate in candidates):
+    def _denies_skill_path(
+        self, lineage: list[tuple[Path, tuple[int, int] | None]], *, writing: bool, search_root: bool,
+    ) -> bool:
+        path, _ = lineage[0]
+        parts = _folded_parts(path)
+        if parts[:2] == ("/", ".vol"):
+            return True
+        ids = {identity for _, identity in lineage}
+        if self.denied_skills.matches(lineage):
+            return True
+        roots = self.current_skills.matches(lineage)
+        profiles = (len(parts) - depth for depth in self.profiles.matches(lineage))
+        in_profile_skills = any(
+            parts[index + 1:index + 2] == ("skills",)
+            or parts[index + 1:index + 3] == ("cache", "skill-sources")
+            for index in profiles
+        )
+        if not (roots or in_profile_skills):
+            return False
+        if writing:
+            return True
+        if search_root and 0 in roots:
+            return False
+        if any(path.is_relative_to(root) for root in self.skill_roots):
+            return not any(path.is_relative_to(directory) for directory in self.allowed_skills)
+        return not (ids & self.allowed_skill_ids and any(
+            path.relative_to(lineage[depth][0]).is_relative_to(directory)
+            for depth in roots for directory in self.allowed_skill_relatives
+        ))
+
+    def classify(
+        self, path: Path, *, resolved: Path | None = None,
+        writing: bool = False, search_root: bool = False,
+    ) -> Literal["secret", "guarded", "skill"] | None:
+        candidates = (Path(os.path.abspath(path)), path.resolve() if resolved is None else resolved)
+        if self.skill_roots and _folded_parts(path.absolute())[:2] == ("/", ".vol"):
+            return "skill"
+        lineages = [
+            [(ancestor, _identity(ancestor)) for ancestor in (candidate, *candidate.parents)]
+            for candidate in dict.fromkeys(candidates)
+        ]
+        if any(0 in self.secret_entries.matches(lineage) for lineage in lineages):
             return "secret"
-        if any(candidate in self.guarded or any(
-            candidate.is_relative_to(directory) for directory in self.guarded_dirs
-        ) for candidate in candidates):
-            return "guarded"
-        for candidate in candidates:
-            for directory in self.kanban_dirs:
-                if not candidate.is_relative_to(directory):
-                    continue
-                parts = candidate.relative_to(directory).parts
+        if self.skill_roots and any(
+            self._denies_skill_path(lineage, writing=writing, search_root=search_root)
+            for lineage in lineages
+        ):
+            return "skill"
+        for lineage in lineages:
+            if 0 in self.guarded_entries.matches(lineage) or self.guarded_dirs.matches(lineage):
+                return "guarded"
+            for depth in self.kanban_dirs.matches(lineage):
+                parts = lineage[0][0].parts[-depth:] if depth else ()
                 if len(parts) < 3 or parts[0] != "boards" or parts[2] != "workspaces":
                     return "guarded"
         return None
 
 
-def is_protected(path: Path, home: Home) -> Literal["secret", "guarded", None]:  # noqa: PYI061
-    return _ProtectedPaths(home).classify(path)
+def resolve_protected_path(
+    raw: str, ctx: ToolContext, grant: frozenset[str] | None,
+) -> tuple[Path, Literal["secret", "guarded", "skill"] | None]:
+    original = _absolute_path(raw, ctx)
+    resolved = original.resolve()
+    risk = _ProtectedPaths(ctx.home, grant).classify(
+        resolved if grant is None else original, resolved=resolved,
+    )
+    return resolved, risk
 
 
 def _serialized_length(value: object) -> int:
@@ -120,9 +225,12 @@ def _file_size(path: Path) -> int:
     return info.st_size
 
 
-def _read(path: Path, args: dict) -> dict:
+def _read(path: Path, args: dict, protected: _ProtectedPaths) -> dict:
     if path.is_dir():
-        entries = (p.name + ("/" if p.is_dir() else "") for p in sorted(path.iterdir()))
+        entries = (
+            entry.name + ("/" if entry.is_dir() else "") for entry in sorted(path.iterdir())
+            if not protected.skill_roots or protected.classify(entry) != "skill"
+        )
         result = []
         budget = MAX_RESULT_CHARS - 100
         for entry in islice(entries, 500):
@@ -226,6 +334,13 @@ def _patch(path: Path, args: dict) -> dict:
     return {"success": True, "replacements": count, "diff": "".join(lines)}
 
 
+def _search_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _walk(path: Path, deadline: float) -> Iterator[Path]:
     if not path.is_dir():
         yield path
@@ -237,11 +352,11 @@ def _walk(path: Path, deadline: float) -> Iterator[Path]:
         if entry is None:
             stack.pop()
             continue
-        if entry.is_dir():
+        if _search_is_dir(entry):
             if entry.name in _SKIP_DIRS or entry.is_symlink():
                 continue
             try:
-                children = sorted(entry.iterdir(), key=lambda p: p.name + ("/" if p.is_dir() else ""))
+                children = sorted(entry.iterdir(), key=lambda p: p.name + ("/" if _search_is_dir(p) else ""))
             except OSError:
                 if entry == path:
                     raise
@@ -302,7 +417,12 @@ def _search(path: Path, args: dict, protected: _ProtectedPaths) -> dict:
     for candidate in _walk(path, deadline):
         if time.monotonic() >= deadline:
             break
-        if protected.classify(candidate) == "secret":
+        try:
+            risk = protected.classify(candidate)
+        except (OSError, RuntimeError):
+            # 旧版 pathlib 在解析坏链接时会抛异常。
+            continue
+        if risk in ("secret", "skill"):
             continue
         relative = candidate.relative_to(root).as_posix()
         if file_glob is not None and not _glob(relative, file_glob):
@@ -326,10 +446,14 @@ def _search(path: Path, args: dict, protected: _ProtectedPaths) -> dict:
 def _mutate(original: Path, path: Path, args: dict, ctx: ToolContext, operation: str,
             risk: str | None) -> dict:
     with _WRITE_LOCK:
-        current = is_protected(original, ctx.home)
+        resolved = original.resolve()
+        grant = skill_grant(ctx.turn, ctx.config)
+        current = _ProtectedPaths(ctx.home, grant).classify(original, resolved=resolved, writing=True)
         if current == "secret":
             return {"error": _SECRET_ERROR}
-        if original.resolve() != path or current != risk or ctx.cancel.is_set():
+        if current == "skill":
+            return {"error": SKILL_PATH_ERROR}
+        if resolved != path or current != risk or ctx.cancel.is_set():
             return {"error": "目标路径或权限已变化，或操作已取消"}
         if operation == "patch":
             return _patch(path, args)
@@ -340,12 +464,18 @@ async def _invoke(operation: str, args: dict, ctx: ToolContext) -> dict:
     try:
         original = _absolute_path(args.get("path", "."), ctx)
         path = original.resolve()
-        protected = _ProtectedPaths(ctx.home)
-        risk = protected.classify(original)
+        grant = skill_grant(ctx.turn, ctx.config)
+        protected = _ProtectedPaths(ctx.home, grant)
+        risk = protected.classify(
+            original, resolved=path, writing=operation in ("write_file", "patch"),
+            search_root=operation == "search_files",
+        )
         if risk == "secret":
             return {"error": _SECRET_ERROR}
+        if risk == "skill":
+            return {"error": SKILL_PATH_ERROR}
         if operation == "read_file":
-            return await asyncio.to_thread(_read, path, args)
+            return await asyncio.to_thread(_read, path, args, protected)
         if operation == "search_files":
             return await asyncio.to_thread(_search, path, args, protected)
         if risk == "guarded":

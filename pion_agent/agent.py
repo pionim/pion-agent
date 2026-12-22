@@ -19,6 +19,7 @@ from pion_agent.compaction import (
 )
 from pion_agent.config import Config, chat_context_window
 from pion_agent.errors import UserFacingError
+from pion_agent.grants import skill_grant
 from pion_agent.hooks import (
     HookBus,
     PostToolCall,
@@ -63,6 +64,7 @@ class TurnContext:
     mode: Literal["chat", "cron", "delegate", "kanban"] = "chat"
     toolsets: frozenset[str] | None = None
     local_cwd: str | None = None
+    grant_chat: tuple[str, str] | None = None
 
 
 class TurnSink(Protocol):
@@ -247,6 +249,7 @@ class Agent:
 
     def _new_session(self, ctx: TurnContext) -> Session:
         config, secrets = self._config, self._settings.secrets
+        allowed = skill_grant(ctx, config)
         toolsets = set()
         if self._registry is not None:
             tool_ctx = ToolContext(
@@ -277,7 +280,9 @@ class Agent:
                     )
                 else:
                     library = library.with_toolsets(toolsets)
-                skills, broken = library.scan()
+                skills, broken = library.with_allowed(None).scan()
+                if allowed is not None:
+                    skills = [skill for skill in skills if skill.name in allowed]
                 if any(item.directory == library.root for item in broken):
                     logging.getLogger(__name__).warning("无法扫描会话的技能目录")
             except Exception:  # noqa: BLE001 - 技能索引是可选的会话内容。
@@ -287,7 +292,10 @@ class Agent:
             self._home, channel=ctx.channel, role=ctx.role, toolsets=toolsets,
             memory=memory, skills=skills, mode=ctx.mode,
         )
-        return self._store.new_session(ctx.conversation_key, prompt, role=ctx.role.value)
+        session = self._store.new_session(ctx.conversation_key, prompt, role=ctx.role.value)
+        if allowed is not None:
+            self._store.set_session_data(session.id, "skill_grant", sorted(allowed))
+        return session
 
     def reset(self, ctx: TurnContext) -> None:
         self._new_session(ctx)
@@ -546,7 +554,12 @@ class Agent:
                 # asyncio.wait 被取消时，共享的首次连接等待仍可供其他轮使用。
                 await _until_cancelled(asyncio.wait(pending), cancel)
             session = self._store.current_session(ctx.conversation_key)
-            if session is None or session.role != ctx.role.value:
+            grant = skill_grant(ctx, config)
+            grant_data = None if grant is None else sorted(grant)
+            if (
+                session is None or session.role != ctx.role.value
+                or self._store.get_session_data(session.id, "skill_grant") != grant_data
+            ):
                 session = self._new_session(ctx)
                 if hooks is not None:
                     await hooks.emit("session_start", SessionStart(ctx, session.id))

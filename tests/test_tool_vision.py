@@ -1,6 +1,8 @@
 import asyncio
 import json
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -61,6 +63,33 @@ async def test_local_image_is_sent_to_model(vision, registry, tmp_path):
         {"type": "text", "text": "是什么？"},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
     ]
+
+
+async def test_image_outside_skill_grant_is_not_sent(vision, registry):
+    from test_skills import make_skill
+
+    ctx, server = vision
+    path = make_skill(ctx.home.skills_dir, "b") / "x.png"
+    path.write_bytes(b"abc")
+    ctx.config = replace(ctx.config, dm_skills={"fake:c1": ("a",)})
+    server.script(reply("图片"))
+    assert "error" in await analyze(registry, ctx, path)
+    assert not server.requests
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Data volume alias")
+async def test_skill_volume_alias_is_not_sent_to_vision(vision, registry):
+    from test_skills import make_skill
+
+    ctx, server = vision
+    path = make_skill(ctx.home.skills_dir, "b") / "x.png"
+    path.write_bytes(b"abc")
+    alternate = Path("/System/Volumes/Data") / path.relative_to("/")
+    assert alternate.samefile(path)
+    ctx.config = replace(ctx.config, dm_skills={"fake:c1": ()})
+    server.script(reply("图片"))
+    assert "error" in await analyze(registry, ctx, alternate)
+    assert not server.requests
 
 
 async def test_prefers_auxiliary_model(vision, registry, tmp_path):

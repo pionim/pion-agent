@@ -33,8 +33,12 @@
 | `home_chat.channel` | 字符串 | 未设 | 主对话所在渠道 |
 | `home_chat.chat_id` | 字符串 | 未设 | 主对话 ID |
 | `tools.owner` | 字符串列表 | 全部已登记工具集 | 主人私聊的工具集 |
-| `tools.restricted` | 字符串列表 | [web] | 受限私聊及未单独配置的群工具集 |
-| `groups.<名字>.toolsets` | 字符串列表 | 同受限用户 | 指定群的工具集 |
+| `tools.restricted` | 字符串列表 | [web] | 受限私聊的工具集，也是群工具集的最后一级默认值 |
+| `group_defaults.toolsets` | 字符串列表 | 同 `tools.restricted` | 已批准群的默认工具集 |
+| `group_defaults.skills` | 字符串列表 | 未设 | 已批准群的默认技能清单 |
+| `groups.<名字>.toolsets` | 字符串列表 | 同 `group_defaults.toolsets` | 指定群的工具集 |
+| `groups.<名字>.skills` | 字符串列表 | 未设 | 指定群的技能清单 |
+| `dms.<名字>.skills` | 字符串列表 | 未设 | 指定私聊的技能清单 |
 | `approvals.mode` | on / off 或布尔 | on | 是否启用护栏 |
 | `approvals.timeout_seconds` | 正整数 | 300 | 等待主人批准的时限 |
 | `approvals.always_allow` | 字符串列表 | [] | 始终允许的风险键 |
@@ -126,6 +130,8 @@
 | `skills.sources.repo` | 字符串 | 映射条目必填 | 技能源仓库 |
 | `skills.sources.path` | 字符串 | 仓库根目录 | 仓库内子目录 |
 | `skills.sources.ref` | 字符串 | 未设 | 指定 Git 引用 |
+| `skills.allow` | 字符串列表 | 未设 | 群和受限私聊的全局技能清单 |
+| `skills.subagent` | 字符串列表 | 未设 | 子 agent 的额外技能限制 |
 | `mcp_servers.<名字>.transport` | stdio / http / sse | 随 command / url 推断 | 传输类型 |
 | `mcp_servers.<名字>.command` | 字符串 | 未设 | stdio 命令，与 url 二选一 |
 | `mcp_servers.<名字>.args` | 字符串列表 | [] | stdio 命令参数 |
@@ -166,7 +172,9 @@ models:
 agent: {max_iterations: 60, show_reasoning: true}
 home_chat: {channel: pion, chat_id: 'example-dm'}
 tools: {owner: [file, web], restricted: []}
-groups: {'pion:example-group': {toolsets: [web]}}
+group_defaults: {toolsets: [web, skills], skills: []}
+groups: {'pion:example-group': {toolsets: [web, skills], skills: [sample-skill]}}
+dms: {'pion:example-dm': {skills: ['*']}}
 approvals: {mode: 'off', timeout_seconds: 120, always_allow: [example-rule]}
 memory: {memory_char_limit: 3000, user_char_limit: 1600}
 compression: {enabled: false, threshold: 0.8, tail_ratio: 0.25}
@@ -188,7 +196,10 @@ delegation: {max_concurrent: 2, max_iterations: 20, timeout: 120}
 code_execution: {timeout: 60, max_tool_calls: 10, max_output_chars: 10000}
 hooks: {timeout: 2.0}
 plugins: {enabled: [room], config: {room: {enabled: false, port: 9876}}}
-skills: {sources: [{name: sample, repo: 'https://example.com/sample/skills.git', path: skills, ref: main}]}
+skills:
+  sources: [{name: sample, repo: 'https://example.com/sample/skills.git', path: skills, ref: main}]
+  allow: [sample-skill]
+  subagent: []
 mcp_servers:
   local: {enabled: false, transport: stdio, command: python, args: [notes_server.py], env: {NOTES_KEY: '${SAMPLE_NOTES_KEY}'}, timeout: 20, connect_timeout: 10, tools: {include: [list_notes], exclude: [delete_note]}}
   remote: {enabled: false, transport: http, url: 'https://example.com/mcp', headers: {Authorization: 'Bearer ${SAMPLE_MCP_KEY}'}}
@@ -214,4 +225,8 @@ kanban: {dispatch_in_gateway: false, dispatch_interval: 60, max_workers: 2, fail
 | `FEISHU_VERIFICATION_TOKEN` | 飞书 webhook 校验令牌 |
 | `FEISHU_ENCRYPT_KEY` | 飞书 webhook 可选加密密钥 |
 ## 生效时机
-手动编辑后重启网关可应用整份配置。渠道启停、监听、凭据与允许名单、插件启停和配置、定时任务数量上限，以及在未创建调度器时启动定时任务或看板调度，需要重建运行实例。运行中的主人私聊 `/model` 切换会触发重载，重建模型客户端，并更新 Agent、网关和批准管理器的配置及 MCP 连接。已经组装的会话系统提示保留到会话重置。
+手动编辑后重启网关可应用整份配置。渠道启停、监听、凭据与允许名单、插件启停和配置、定时任务数量上限，以及在未创建调度器时启动定时任务或看板调度，需要重建运行实例。运行中的主人私聊 `/model` 切换会触发重载，重建模型客户端，并更新 Agent、网关和批准管理器的配置及 MCP 连接。
+
+`skills grant` 写操作和 `toolsets enable|disable --group-default` 会通知对应 profile 的网关热加载。会话原有系统提示保留到重置。技能授权另有自动更新规则，生效清单变化后下一轮会创建新会话并重新生成索引。原先不限且仍不限的会话继续沿用已有上下文。
+
+群的工具集依次继承 `groups.<渠道:chat_id>.toolsets`、`group_defaults.toolsets` 和 `tools.restricted`。私聊工具集仍由主人或受限角色设置决定。技能清单用 `[]` 表示空，`["*"]` 表示全部。省略清单时按会话类型查找下一层，空的 `group_defaults: {}` 或 YAML null 仍算存在。[技能授权优先级和命令](skills.md#会话技能授权)
