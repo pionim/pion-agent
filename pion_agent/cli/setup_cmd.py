@@ -311,10 +311,11 @@ async def _offer_feishu_sdk(io: SetupIO, lang: Lang) -> None:
 
 async def _setup_feishu(runtime: "Runtime", io: SetupIO, lang: Lang) -> bool:
     config = runtime.config.feishu
-    choice = io.ask(t(lang, "setup.feishu_domain"), default=config.domain).strip().lower()
-    domain = {"1": "feishu", "2": "lark", "feishu": "feishu", "lark": "lark"}.get(choice)
-    if domain is None:
-        raise UserFacingError(t(lang, "setup.feishu_invalid_domain"))
+    domain = io.select(
+        t(lang, "setup.feishu_domain"),
+        [("feishu", t(lang, "setup.feishu_domain_feishu")), ("lark", "Lark")],
+        default=config.domain,
+    )
     app_id = _required(io, t(lang, "setup.app_id"), default=runtime.secrets.get("FEISHU_APP_ID"))
     app_secret = _required(io, t(lang, "setup.app_secret"), default=runtime.secrets.get("FEISHU_APP_SECRET"),
                            secret=True)
@@ -414,11 +415,17 @@ async def run_setup(
 ) -> int:
     lang = await _setup_language(runtime, io)
     model = await _setup_model(runtime, io, lang)
+    configured_channels = (
+        ("pion", runtime.config.pion),
+        ("telegram", runtime.config.telegram),
+        ("feishu", runtime.config.feishu),
+    )
+    default_channel = next((name for name, config in configured_channels if config.enabled), "pion")
     choice = io.select(
         t(lang, "setup.channel"),
         [("pion", "Pion IM"), ("telegram", "Telegram"),
          ("feishu", t(lang, "setup.channel_feishu")), ("skip", t(lang, "setup.channel_skip"))],
-        default="pion",
+        default=default_channel,
     )
     if choice in ("telegram", "feishu"):
         connect = _setup_telegram if choice == "telegram" else _setup_feishu

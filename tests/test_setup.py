@@ -220,7 +220,7 @@ async def test_setup_feishu_writes_credentials_and_domain(home, model, monkeypat
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, "")
+        io = ScriptedIO(*answers(model), "feishu", "lark", feishu.app_id, feishu.app_secret, "")
         await setup(home, io)
         assert feishu.calls["token"] == [{"app_id": feishu.app_id, "app_secret": feishu.app_secret}]
         assert feishu.calls["bot_info"] == [None]
@@ -237,6 +237,25 @@ async def test_setup_feishu_writes_credentials_and_domain(home, model, monkeypat
     assert feishu.app_secret not in text + home.config_file.read_text()
 
 
+@pytest.mark.parametrize(("language", "prompt", "label"), [
+    ("en", "Which domain?", "Feishu"),
+    ("zh", "选择域名", "飞书"),
+])
+async def test_setup_feishu_defaults_to_saved_choices(home, model, monkeypatch, language, prompt, label):
+    monkeypatch.setattr(setup_cmd, "_feishu_sdk_installed", lambda: True)
+    model.script(reply("hello"))
+    async with FakeFeishu() as feishu:
+        update_config(home, "channels.feishu.api_base", feishu.base_url)
+        update_config(home, "channels.feishu.domain", "lark")
+        update_config(home, "channels.feishu.enabled", True)
+        io = ScriptedIO(language, *answers(model)[1:], "", "", feishu.app_id, feishu.app_secret, "")
+        await setup(home, io)
+
+    assert io.selections[-2][2] == "feishu"
+    assert io.selections[-1] == (prompt, [("feishu", label), ("lark", "Lark")], "lark")
+    assert load_config(home).feishu.domain == "lark"
+
+
 async def _feishu_install_flow(home, model, monkeypatch, answer, result):
     monkeypatch.setattr(setup_cmd, "_feishu_sdk_installed", lambda: False)
     calls = []
@@ -244,7 +263,7 @@ async def _feishu_install_flow(home, model, monkeypatch, answer, result):
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, answer, "")
+        io = ScriptedIO(*answers(model), "feishu", "lark", feishu.app_id, feishu.app_secret, answer, "")
         await setup(home, io)
     return io, calls
 
@@ -277,7 +296,7 @@ async def test_setup_feishu_no_checkout_hint_shown_once(home, model, monkeypatch
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, "y", "")
+        io = ScriptedIO(*answers(model), "feishu", "lark", feishu.app_id, feishu.app_secret, "y", "")
         await setup(home, io)
     text = "\n".join(io.output)
     assert "当前不是从 Git 检出安装" in text
@@ -290,7 +309,7 @@ async def test_setup_feishu_sdk_present_no_prompt(home, model, monkeypatch):
     model.script(reply("你好"))
     async with FakeFeishu() as feishu:
         update_config(home, "channels.feishu.api_base", feishu.base_url)
-        io = ScriptedIO(*answers(model), "feishu", "2", feishu.app_id, feishu.app_secret, "")
+        io = ScriptedIO(*answers(model), "feishu", "lark", feishu.app_id, feishu.app_secret, "")
         await setup(home, io)
     assert not any("飞书长连接需要额外组件" in prompt for prompt, *_ in io.prompts)
     assert _INSTALL_HINT not in "\n".join(io.output)

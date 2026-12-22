@@ -65,7 +65,7 @@ pion-agent setup
 2. 在服务商列表中选择「自定义（OpenAI 兼容）」，然后输入服务商名称、模型 API 地址和密钥。地址应包含服务要求的路径前缀，例如 `/v1`。
 3. 从获取的模型列表中选择，或选「手动输入模型名」。列表不可用时，向导会直接询问模型名。交互终端可用方向键和关键词过滤，其他环境使用编号菜单。
 4. 查看向导显示的上下文窗口及其来源。先取模型 API 的有效字段，再查内置表。两者都缺失时，向导才会要求确认，可保留已设置的窗口或默认的 128,000 token，也可输入新的正整数。
-5. 向导发送简短问候来验证模型，然后用方向键选择 Pion IM（默认）、Telegram、飞书/Lark 或先不连接。非 TTY 环境使用编号菜单。连接 Pion IM 时，打开确认链接，核对配对码并确认。启用渠道或 API 入口后，向导还会询问是否安装后台服务。
+5. 向导发送简短问候来验证模型，然后用方向键选择 Pion IM（首次运行默认）、Telegram、飞书/Lark 或先不连接。重跑时按菜单顺序默认选中第一个已启用的聊天渠道。非 TTY 环境使用编号菜单。连接 Pion IM 时，打开确认链接，核对配对码并确认。启用渠道或 API 入口后，向导还会询问是否安装后台服务。
 
 确认提示用 `[Y/n]` 或 `[y/N]` 标记默认选项，回车采用大写字母所示的答案。两种界面语言都接受 `y`、`yes`、`n`、`no`，忽略字母大小写。配置保存在主目录的 `config.yaml`，密钥保存在权限为 `0600` 的 `.env`。
 
@@ -98,7 +98,7 @@ pion-agent pairing approve pion <配对码> --owner
 1. 在飞书或 Lark 开放平台创建自建应用并开启机器人能力。订阅 `im.message.receive_v1`，添加 `card.action.trigger` 卡片回调，配置应用可用范围并发布。
 2. 开通 `im:message.p2p_msg:readonly`（接收私聊）、`im:message.group_at_msg:readonly`（接收群 @）和 `im:message:send_as_bot`（发送消息）。收发图片和文件还需 `im:resource`。默认使用长连接接收事件和回调。参见 [飞书交互机器人指南](https://open.feishu.cn/document/uAjLw4CM/ukzMukzMukzM/feishu-cards/quick-start)。
 3. 使用长连接时，一键安装的用户在引导中按提示安装组件即可；源码安装在仓库运行 `pip install -e '.[feishu]'`。然后在开放平台选择长连接。平台要求验证连接时，先启动网关，再保存订阅和回调设置。
-4. 运行 `pion-agent setup`，选择 `3. 飞书/Lark`，填写域名、App ID 与 App Secret。凭据保存到 `.env` 的 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET`。
+4. 运行 `pion-agent setup`，选择「飞书/Lark」，再用方向键选择「飞书」或「Lark」。非 TTY 环境使用编号菜单，重跑时默认选中已保存的域名。随后填写 App ID 与 App Secret。凭据保存到 `.env` 的 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET`。
 5. 启动 `pion-agent run`，私聊机器人取得配对码，然后在主机运行 `pion-agent pairing approve feishu <配对码> --owner`。
 
 ## Telegram 与飞书/Lark 配置
