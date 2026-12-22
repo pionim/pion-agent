@@ -13,6 +13,7 @@ from pion_agent.approval import _cron_delivery
 from pion_agent.config import group_toolsets_for, resolve_timezone
 from pion_agent.errors import UserFacingError
 from pion_agent.grants import skill_grant
+from pion_agent.i18n import resolve_language, t
 from pion_agent.identity import Role
 from pion_agent.skills import SkillError
 
@@ -24,8 +25,6 @@ if TYPE_CHECKING:
     from pion_agent.gateway import Gateway
 
 _logger = logging.getLogger(__name__)
-_INTERRUPTED = "网关停止，运行中断"
-_OVERLAP = "上一次运行尚未结束"
 
 
 @dataclass
@@ -136,7 +135,7 @@ class Scheduler:
         # 任务若在协程首次执行前就被取消，也要结清已经认领的记录。
         for entry in active:
             if entry.task.cancelled():
-                self._finish(entry.run, status="interrupted", detail=_INTERRUPTED)
+                self._finish(entry.run, status="interrupted", detail=t(resolve_language(self._runtime.config.language), "cron_notice.interrupted"))
 
     async def wait_idle(self) -> None:
         while self._active:
@@ -144,6 +143,7 @@ class Scheduler:
 
     async def tick(self) -> None:
         config = self._runtime.config
+        lang = resolve_language(config.language)
         if self._stopping or not config.cron_enabled:
             return
         tz = resolve_timezone(config)
@@ -160,9 +160,9 @@ class Scheduler:
             try:
                 role = self._creator_role(job)
                 if role is Role.UNKNOWN:
-                    reason = "创建群已撤销批准" if job.origin.chat_kind == "group" else "创建者已失去访问资格"
+                    reason = t(lang, 'cron_notice.group_unapproved') if job.origin.chat_kind == "group" else t(lang, 'cron_notice.creator_unapproved')
                     self._jobs.update(job.id, state="paused", paused_reason=reason, run_now=False)
-                    notices.append(f"【定时任务：{job.name}】已暂停：{reason}")
+                    notices.append(t(lang, 'cron_notice.paused_notice', name=job.name, reason=reason))
                     continue
 
                 catch_up = due and now - job.next_run_at > timedelta(
@@ -183,13 +183,13 @@ class Scheduler:
                 self._jobs.update(job.id, **changes)
                 started = _disk_time(self._clock().astimezone(tz))
                 if overlapping and not catch_up:
-                    self._jobs.record_skip(job, scheduled_at=scheduled, at=started, detail=_OVERLAP)
+                    self._jobs.record_skip(job, scheduled_at=scheduled, at=started, detail=t(lang, "cron_notice.overlap"))
                     continue
                 run = self._jobs.start_run(
                     job, scheduled_at=scheduled, started_at=started, catch_up=catch_up,
                 )
                 if overlapping:
-                    self._finish(run, status="skipped", detail=_OVERLAP)
+                    self._finish(run, status="skipped", detail=t(lang, "cron_notice.overlap"))
                     continue
             except KeyError:
                 # 另一个进程可能刚删除这个任务。
@@ -245,7 +245,8 @@ class Scheduler:
         return "\n\n".join([*parts, job.prompt])
 
     async def _run(self, job: Job, run: Run, role: Role, cancel: asyncio.Event) -> None:
-        status, detail, delivery, session_id = "interrupted", _INTERRUPTED, "none", None
+        lang = resolve_language(self._runtime.config.language)
+        status, detail, delivery, session_id = "interrupted", t(lang, "cron_notice.interrupted"), "none", None
         ctx = self._turn(job, run, role)
         sink = _RunSink()
         approvals = self._runtime._services.get("approvals")
@@ -256,10 +257,10 @@ class Scheduler:
                 result = await self._runtime.agent.run_turn(ctx, self._prompt(job, ctx), sink, cancel)
                 status, text = result.status, result.text
                 detail = redact_secrets(
-                    sink.note or "无法完成对话", self._runtime.console_secrets,
+                    sink.note or t(lang, 'cron_notice.turn_failed'), self._runtime.console_secrets,
                 ) if status == "error" else ""
             except Exception:  # noqa: BLE001 — 单次运行失败不能停止调度器。
-                status, text, detail = "error", "", "无法完成对话"
+                status, text, detail = "error", "", t(lang, 'cron_notice.turn_failed')
             finally:
                 session = self._runtime.store.current_session(ctx.conversation_key)
                 if session is not None:
@@ -267,10 +268,10 @@ class Scheduler:
                 denials = approvals.take_denials(session_id) if approvals and session else []
 
             if status == "cancelled" or cancel.is_set():
-                status, detail = "interrupted", _INTERRUPTED
+                status, detail = "interrupted", t(lang, "cron_notice.interrupted")
                 return
             if status == "error":
-                text = f"任务失败：{detail}"
+                text = t(lang, 'cron_notice.failed', detail=detail)
             if denials:
                 status = "denied"
                 detail = "\n".join(filter(None, [detail, *denials]))
@@ -278,11 +279,11 @@ class Scheduler:
                 if reply == "[SILENT]":
                     reply = ""
                 text = "\n\n".join(filter(None, [
-                    reply, "以下操作没有获批：\n" + "\n".join(denials),
+                    reply, t(lang, 'cron_notice.denied') + "\n".join(denials),
                 ]))
             delivery = await self._deliver(job, text)
         except asyncio.CancelledError:
-            status, detail, delivery = "interrupted", _INTERRUPTED, "none"
+            status, detail, delivery = "interrupted", t(lang, "cron_notice.interrupted"), "none"
             raise
         finally:
             _cron_delivery.reset(scope)
@@ -303,18 +304,19 @@ class Scheduler:
         ))
 
     async def _deliver(self, job: Job, text: str) -> str:
+        lang = resolve_language(self._runtime.config.language)
         text = text.strip()
         if not text or text == "[SILENT]":
             return "silent"
         if job.deliver == NO_DELIVERY:
             return "none"
-        text = f"【定时任务：{job.name}】\n{text}"
+        text = t(lang, 'cron_notice.delivery', name=job.name, text=text)
         channel, _, chat_id = job.deliver
         if self._valid_target(job.deliver):
             sent = await self._send((channel, chat_id), text)
             if sent is not None:
                 return "sent" if sent else "silent"
-        sent = await self._send(self._gateway.home_chat(), f"原投递目标不可用。\n{text}")
+        sent = await self._send(self._gateway.home_chat(), t(lang, 'cron_notice.fallback', text=text))
         if sent is not None:
             return "fallback" if sent else "silent"
         _logger.warning("无法投递定时任务结果")

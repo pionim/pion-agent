@@ -14,6 +14,7 @@ from pion_agent.channels.base import Button
 from pion_agent.config import Config, load_config, update_config
 from pion_agent.errors import UserFacingError
 from pion_agent.gateway import Gateway
+from pion_agent.i18n import MESSAGES, Lang, resolve_language, t
 from pion_agent.identity import Role
 from pion_agent.paths import Home, resolve_home
 from pion_agent.prompts_io import Prompter
@@ -24,6 +25,10 @@ from pion_agent.tools.registry import ToolContext
 class Risk:
     key: str
     reason: str
+
+    def display_reason(self, lang: Lang) -> str:
+        key = f"approval.risk.{self.key}"
+        return t(lang, key) if lang == "en" and key in MESSAGES else self.reason
 
 
 SELF_MODIFY = Risk("self_modify", "修改 Agent 自身的配置或身份")
@@ -521,11 +526,6 @@ def detect(command: str, *, home: Home | None = None) -> Risk | None:
     return None
 
 
-_ONCE = Button("允许一次", "once")
-_SESSION = Button("本次会话都允许", "session")
-_ALWAYS = Button("始终允许", "always")
-_DENY = Button("拒绝", "deny")
-
 # 轮次的 chat_kind 表示创建来源，批准则跟随实际投递目标。
 _cron_delivery: ContextVar[tuple[str | None, Callable[[], bool]] | None] = ContextVar(
     "cron_delivery", default=None,
@@ -563,14 +563,11 @@ class ApprovalManager:
         try:
             outcome = await self._decide(ctx, action, risk)
         finally:
-            if ctx.turn.mode == "cron":
-                reason = {
-                    "deny": "主人拒绝", "timeout": "批准超时", "undeliverable": "无法送达批准请求",
-                }.get(outcome)
-                if reason is not None:
-                    self._denials.setdefault(ctx.session_id, []).append(
-                        f"{reason}：{self._redact(action, ctx)}",
-                    )
+            if ctx.turn.mode == "cron" and outcome in {"deny", "timeout", "undeliverable"}:
+                lang = resolve_language(self._config.language)
+                self._denials.setdefault(ctx.session_id, []).append(
+                    t(lang, f"approval.cron_{outcome}", action=self._redact(action, ctx)),
+                )
             self._record(ctx, request_id, action, risk, outcome)
         return outcome in {"once", "session", "always", "exempt"}
 
@@ -590,21 +587,21 @@ class ApprovalManager:
         current = (ctx.turn.channel, ctx.turn.chat_id)
         cron = ctx.turn.mode == "cron"
         direct = not cron and ctx.turn.role is Role.OWNER and self._prompter.can_prompt(current[0])
-        options = (
-            (_ONCE, _SESSION, _ALWAYS, _DENY) if direct and not required else (_ONCE, _DENY)
-        )
+        lang = resolve_language(self._config.language)
+        choices = ("once", "session", "always", "deny") if direct and not required else ("once", "deny")
+        options = tuple(Button(t(lang, f"approval.{choice}"), choice) for choice in choices)
         shown = self._redact(action, ctx)
         if len(shown) > 500:
-            shown = shown[:500] + "…（已截断）"
-        reason = self._redact(risk.reason, ctx)
-        prompt = f"Agent 想执行一项有风险的操作：\n  {shown}\n原因：{reason}"
+            shown = shown[:500] + t(lang, "approval.truncated")
+        reason = self._redact(risk.display_reason(lang), ctx)
+        prompt = t(lang, "approval.request", action=shown, reason=reason)
         if direct:
             answer = await self._prompter.ask(
                 current, prompt, (options,), timeout=self._config.approvals_timeout,
                 owner_only=True, cancel=ctx.cancel,
             )
         else:
-            prompt += f"\n（来自 {ctx.turn.sender_name} 的对话）"
+            prompt += t(lang, "approval.sender", name=ctx.turn.sender_name)
             home = self._gateway.home_chat()
             targets = []
             if cron:
@@ -631,9 +628,9 @@ class ApprovalManager:
             return answer.kind
         if not any(button.data == answer.value for button in options):
             return "deny"
-        if answer.value == _SESSION.data:
+        if answer.value == "session":
             self._session_allow.add((ctx.session_id, risk.key))
-        if answer.value == _ALWAYS.data:
+        if answer.value == "always":
             try:
                 # 多个会话可能同时收到批准，写入前读取最新的持久配置。
                 existing = load_config(self._home).approvals_always_allow

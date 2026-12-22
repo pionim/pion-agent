@@ -4,14 +4,15 @@ from typing import TYPE_CHECKING
 
 from pion_agent.channels.local import LocalChannel
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import Lang, resolve_language, t
 
 if TYPE_CHECKING:
     from pion_agent.cli.main import Runtime
 
 
-def register(commands) -> None:
-    parser = commands.add_parser("chat", help="在本机终端对话")
-    parser.add_argument("--plain", action="store_true", help="使用逐行模式")
+def register(commands, *, lang: Lang = "zh") -> None:
+    parser = commands.add_parser("chat", help=t(lang, "cli.chat"))
+    parser.add_argument("--plain", action="store_true", help=t(lang, "cli.chat_plain"))
 
 
 def use_tui(args) -> bool:
@@ -29,7 +30,7 @@ def run_fullscreen(runtime_factory, home) -> int:
 
 async def run(args, runtime: "Runtime") -> int:
     if runtime.model is None or runtime.agent is None:
-        raise UserFacingError("还没有配置对话模型，请运行 pion-agent setup")
+        raise UserFacingError(t(resolve_language(runtime.config.language), "cli.no_model"))
     channel = LocalChannel(
         sys.stdin, sys.stdout, cwd=os.getcwd(),
         secrets=runtime.console_secrets,

@@ -1,11 +1,11 @@
 from textual.app import ComposeResult
-from textual.binding import Binding
 from textual.containers import HorizontalScroll, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
 from pion_agent.console import Backend, BackendError
+from pion_agent.i18n import Lang, localize_error, t
 
 from .widgets import plain
 
@@ -23,18 +23,17 @@ class KanbanScreen(ModalScreen[None]):
     KanbanScreen OptionList { height: 1fr; }
     KanbanScreen #kanban-detail Static { height: auto; }
     """
-    BINDINGS = (
-        Binding("left", "column(-1)", "上一列", priority=True),
-        Binding("right", "column(1)", "下一列", priority=True),
-        Binding("r", "refresh_board", "刷新"),
-        Binding("b", "next_board", "切换看板"),
-        Binding("escape", "back", "返回", priority=True),
-    )
     REFRESH_INTERVAL = 5
 
-    def __init__(self, backend: Backend):
+    def __init__(self, backend: Backend, *, lang: Lang = "zh"):
         super().__init__()
         self._backend = backend
+        self._lang = lang
+        self._bindings.bind("left", "column(-1)", t(self._lang, 'tui.kanban.previous_column'), priority=True)
+        self._bindings.bind("right", "column(1)", t(self._lang, 'tui.kanban.next_column'), priority=True)
+        self._bindings.bind("r", "refresh_board", t(self._lang, 'tui.kanban.refresh'))
+        self._bindings.bind("b", "next_board", t(self._lang, 'tui.kanban.next_board'))
+        self._bindings.bind("escape", "back", t(self._lang, 'tui.kanban.back'), priority=True)
         self._board: str | None = None
         self._boards: list[str] = []
         self._columns: dict | None = None
@@ -42,7 +41,7 @@ class KanbanScreen(ModalScreen[None]):
         self._task_id: int | None = None
 
     def compose(self) -> ComposeResult:
-        yield Static("正在读取看板…", id="kanban-title")
+        yield Static(t(self._lang, 'tui.kanban.loading'), id="kanban-title")
         with HorizontalScroll(id="kanban-columns"):
             for name in _COLUMNS:
                 with Vertical(classes="kanban-column"):
@@ -51,7 +50,7 @@ class KanbanScreen(ModalScreen[None]):
         with VerticalScroll(id="kanban-detail"):
             yield Static(id="kanban-task")
         yield Static(id="kanban-message")
-        yield Static("方向键移动 · Enter 查看 · R 刷新 · B 切换看板 · Esc 返回")
+        yield Static(t(self._lang, 'tui.kanban.controls'))
 
     async def on_mount(self) -> None:
         self.query_one("#kanban-detail").display = False
@@ -81,14 +80,14 @@ class KanbanScreen(ModalScreen[None]):
                 reply = await self._backend.request("kanban", view="task", task_id=self._task_id, **params)
                 self._render_task(reply)
         except BackendError as error:
-            self.query_one("#kanban-message", Static).update(plain(str(error)))
+            self.query_one("#kanban-message", Static).update(plain(localize_error(self._lang, error)))
         else:
             self.query_one("#kanban-message", Static).update("")
 
     def _render_board(self, reply: dict) -> None:
         self._board = reply["board"]
         self._boards = reply["boards"]
-        self.query_one("#kanban-title", Static).update(plain(f"看板 · {self._board}"))
+        self.query_one("#kanban-title", Static).update(plain(t(self._lang, 'tui.kanban.title', board=self._board)))
         columns = reply["columns"]
         for index, state in enumerate(_COLUMNS):
             tasks = columns.get(state, [])
@@ -100,8 +99,7 @@ class KanbanScreen(ModalScreen[None]):
             listing.clear_options()
             listing.add_options(
                 Option(plain(
-                    f"#{row['id']} {row['title']}\n"
-                    f"{row['assignee'] or '未指派'} · 优先级 {row['priority']} · 失败 {row['failures']}"
+                    t(self._lang, 'tui.kanban.task', id=row['id'], title=row['title'], assignee=row['assignee'] or t(self._lang, 'tui.kanban.unassigned'), priority=row['priority'], failures=row['failures'])
                 ), id=str(row["id"]))
                 for row in tasks
             )
@@ -116,15 +114,15 @@ class KanbanScreen(ModalScreen[None]):
         lines = [
             f"#{task['id']} {task['title']} · {task['status']}",
             task["body"], task.get("result") or "", task.get("block_reason") or "",
-            "\n评论",
+            t(self._lang, 'tui.kanban.comments'),
         ]
         lines.extend(f"{row['author']}：{row['body']}" for row in reply["comments"])
-        lines.append("\n运行记录")
+        lines.append(t(self._lang, 'tui.kanban.runs'))
         lines.extend(
             f"#{row['id']} {row['kind']} · {row['profile']} · {row['status']}\n{row['summary']}"
             for row in reply["runs"]
         )
-        lines.append("\n最近事件")
+        lines.append(t(self._lang, 'tui.kanban.events'))
         lines.extend(f"{row['kind']} · {row['actor']}：{row['detail']}" for row in reply["events"])
         self.query_one("#kanban-task", Static).update(plain("\n".join(lines)))
 
@@ -134,7 +132,7 @@ class KanbanScreen(ModalScreen[None]):
         self.query_one("#kanban-columns").display = False
         detail = self.query_one("#kanban-detail", VerticalScroll)
         detail.display = True
-        self.query_one("#kanban-task", Static).update("正在读取任务…")
+        self.query_one("#kanban-task", Static).update(t(self._lang, 'tui.kanban.task_loading'))
         detail.scroll_home(animate=False)
         detail.focus()
         await self._load()

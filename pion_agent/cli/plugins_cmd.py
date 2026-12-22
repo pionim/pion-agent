@@ -1,22 +1,19 @@
 import sys
 
 from pion_agent.config import Config, load_env_file, update_config
+from pion_agent.i18n import Lang, resolve_language, t
 from pion_agent.paths import Home
 from pion_agent.plugins.discovery import Found, discover
 from pion_agent.plugins.manifest import Manifest
 
-_RESTART = "重启网关后生效。"
-_WARNING = "插件在 Agent 进程内运行，拥有这台主机上 Agent 的全部权限。只启用你信任的代码。"
-_SOURCES = {"directory": "目录", "package": "已安装的包"}
 
-
-def register(commands) -> None:
-    parser = commands.add_parser("plugins", help="查看或启停插件")
-    actions = parser.add_subparsers(dest="action", required=True, title="操作")
-    actions.add_parser("list", help="列出插件")
-    for action, label in (("info", "查看"), ("enable", "启用"), ("disable", "停用")):
-        command = actions.add_parser(action, help=f"{label}插件")
-        command.add_argument("name", metavar="名字")
+def register(commands, *, lang: Lang = "zh") -> None:
+    parser = commands.add_parser("plugins", help=t(lang, "cli.plugins"))
+    actions = parser.add_subparsers(dest="action", required=True, title=t(lang, 'plugins.actions'))
+    actions.add_parser("list", help=t(lang, 'plugins.list'))
+    for action, label in (("info", t(lang, 'plugins.info')), ("enable", t(lang, 'plugins.enable')), ("disable", t(lang, 'plugins.disable'))):
+        command = actions.add_parser(action, help=t(lang, 'plugins.action_help', action=label))
+        command.add_argument("name", metavar=t(lang, 'plugins.name'))
 
 
 def _display(value: str) -> str:
@@ -25,46 +22,48 @@ def _display(value: str) -> str:
 
 
 def _list(found: list[Found], config: Config, out) -> None:
+    lang = resolve_language(config.language)
     for item in found:
         if item.problem:
-            status = f"有问题：{_display(item.problem)}"
+            status = t(lang, 'plugins.problem', problem=_display(item.problem))
         else:
-            status = "已启用" if item.name in config.plugins_enabled else "未启用"
+            status = t(lang, 'plugins.enabled') if item.name in config.plugins_enabled else t(lang, 'plugins.disabled')
         version = _display(item.manifest.version) if item.manifest else "—"
         description = _display(item.manifest.description) if item.manifest else "—"
-        print(_display(item.name), version, _SOURCES[item.source], status, description,
+        print(_display(item.name), version, t(lang, f"plugins.{item.source}"), status, description,
               sep="\t", file=out)
     found_names = {item.name for item in found}
     for name in config.plugins_enabled:
         if name not in found_names:
-            print(_display(name), "已启用但未找到", sep="\t", file=out)
+            print(_display(name), t(lang, 'plugins.enabled_missing'), sep="\t", file=out)
 
 
-def _declarations(manifest: Manifest, out) -> None:
+def _declarations(manifest: Manifest, out, lang: Lang) -> None:
     for label, names in (
-        ("工具", manifest.tools),
-        ("命令", manifest.commands),
-        ("渠道", manifest.channels),
-        ("钩子", manifest.hooks),
+        (t(lang, 'plugins.tools'), manifest.tools),
+        (t(lang, 'plugins.commands'), manifest.commands),
+        (t(lang, 'plugins.channels'), manifest.channels),
+        (t(lang, 'plugins.hooks'), manifest.hooks),
     ):
-        print(f"{label}：{'、'.join(names) or '无'}", file=out)
+        print(f"{label}：{'、'.join(names) or t(lang, 'plugins.none')}", file=out)
 
 
 def _info(item: Found, manifest: Manifest, home: Home, config: Config, out) -> None:
-    print(f"名字：{manifest.name}\n版本：{_display(manifest.version)}", file=out)
-    print(f"简介：{_display(manifest.description)}\napi_version：{manifest.api_version}", file=out)
-    print(f"来源：{_SOURCES[item.source]}\n位置：{_display(item.location)}", file=out)
+    lang = resolve_language(config.language)
+    print(t(lang, 'plugins.identity', name=manifest.name, version=_display(manifest.version)), file=out)
+    print(t(lang, 'plugins.description', description=_display(manifest.description), version=manifest.api_version), file=out)
+    print(t(lang, 'plugins.location', source=t(lang, f"plugins.{item.source}"), path=_display(item.location)), file=out)
     if manifest.entry:
         print(f"entry：{_display(manifest.entry)}", file=out)
-    _declarations(manifest, out)
-    print("密钥变量（.env）：", file=out)
+    _declarations(manifest, out, lang)
+    print(t(lang, 'plugins.env'), file=out)
     if manifest.env:
         values = load_env_file(home)
         for name in manifest.env:
-            print(name, "已设置" if values.get(name) else "未设置", file=out)
+            print(name, t(lang, 'plugins.set') if values.get(name) else t(lang, 'plugins.unset'), file=out)
     else:
-        print("无", file=out)
-    print("plugins.config", "已配置" if item.name in config.plugins_config else "未配置", file=out)
+        print(t(lang, 'plugins.none'), file=out)
+    print("plugins.config", t(lang, 'plugins.configured') if item.name in config.plugins_config else t(lang, 'plugins.unconfigured'), file=out)
 
 
 def _write_enabled(home: Home, config: Config, names: list[str]) -> None:
@@ -73,12 +72,13 @@ def _write_enabled(home: Home, config: Config, names: list[str]) -> None:
 
 
 def run(args, home, config, out=sys.stdout) -> int:
+    lang = resolve_language(config.language)
     if args.action == "disable":
         if args.name not in config.plugins_enabled:
-            print(f"插件 {_display(args.name)} 未启用。", file=out)
+            print(t(lang, 'plugins.not_enabled', name=_display(args.name)), file=out)
             return 0
         _write_enabled(home, config, [name for name in config.plugins_enabled if name != args.name])
-        print(f"已停用插件 {_display(args.name)}。\n{_RESTART}", file=out)
+        print(t(lang, 'plugins.deactivated', name=_display(args.name), restart=t(lang, "plugins.restart")), file=out)
         return 0
 
     found = discover(home)
@@ -88,22 +88,22 @@ def run(args, home, config, out=sys.stdout) -> int:
 
     item = next((item for item in found if item.name == args.name), None)
     if item is None:
-        print(f"未找到插件：{_display(args.name)}", file=out)
+        print(t(lang, 'plugins.missing', name=_display(args.name)), file=out)
         return 1
     if item.problem or item.manifest is None:
-        print(f"插件 {_display(item.name)} 有问题：{_display(item.problem or '缺少清单')}", file=out)
+        print(t(lang, 'plugins.invalid', name=_display(item.name), detail=_display(item.problem or t(lang, 'plugins.no_manifest'))), file=out)
         if args.action == "info":
-            print(f"来源：{_SOURCES[item.source]}\n位置：{_display(item.location)}", file=out)
+            print(t(lang, 'plugins.location', source=t(lang, f"plugins.{item.source}"), path=_display(item.location)), file=out)
         return 1
     if args.action == "info":
         _info(item, item.manifest, home, config, out)
         return 0
     if item.name in config.plugins_enabled:
-        print(f"插件 {item.name} 已启用。", file=out)
+        print(t(lang, 'plugins.already_enabled', name=item.name), file=out)
         return 0
 
     _write_enabled(home, config, [*config.plugins_enabled, item.name])
-    print(f"已启用插件 {item.name}。", file=out)
-    _declarations(item.manifest, out)
-    print(_WARNING, _RESTART, sep="\n", file=out)
+    print(t(lang, 'plugins.activated', name=item.name), file=out)
+    _declarations(item.manifest, out, lang)
+    print(t(lang, "plugins.warning"), t(lang, "plugins.restart"), sep="\n", file=out)
     return 0

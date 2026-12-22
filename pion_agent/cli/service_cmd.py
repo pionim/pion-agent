@@ -5,24 +5,18 @@ from collections.abc import Sequence
 from sys import platform
 
 from pion_agent import service
+from pion_agent.config import profile_language
 from pion_agent.i18n import Lang, t
 from pion_agent.paths import Home
 
-_ACTIONS = {
-    "install": "安装后台服务",
-    "uninstall": "卸载后台服务",
-    "status": "查看后台服务状态",
-    "start": "启动后台服务",
-    "stop": "停止后台服务",
-    "restart": "重启后台服务",
-}
+_ACTIONS = ("install", "uninstall", "status", "start", "stop", "restart")
 
 
-def register(commands) -> None:
-    parser = commands.add_parser("service", help="管理后台服务")
-    actions = parser.add_subparsers(dest="action", required=True, title="操作")
-    for action, help_text in _ACTIONS.items():
-        actions.add_parser(action, help=help_text)
+def register(commands, *, lang: Lang = "zh") -> None:
+    parser = commands.add_parser("service", help=t(lang, "service.help"))
+    actions = parser.add_subparsers(dest="action", required=True, title=t(lang, "cli.actions"))
+    for action in _ACTIONS:
+        actions.add_parser(action, help=t(lang, f"service.{action}"))
 
 
 def _run_command(args: Sequence[str], *, timeout: float = 30) -> subprocess.CompletedProcess:
@@ -55,27 +49,28 @@ def install_notes(home: Home, spec: service.ServiceSpec, *, lang: Lang = "zh") -
 
 
 def run(args, home: Home) -> int:
+    lang = profile_language(home)
     action = args.action
     command = f"pion-agent --profile {home.profile} service"
     if action == "install":
         spec = service.install(home, runner=_run_command, platform=platform)
-        print(f"已安装后台服务：{spec.unit_path}")
-        for line in install_notes(home, spec):
+        print(t(lang, "service.installed_path", path=spec.unit_path))
+        for line in install_notes(home, spec, lang=lang):
             print(line)
     elif action == "uninstall":
         removed = service.uninstall(home, runner=_run_command, platform=platform)
-        print("已卸载后台服务。" if removed else "尚未安装后台服务。")
+        print(t(lang, "service.uninstalled") if removed else t(lang, "service.absent"))
     elif action == "status":
         current = service.status(home, runner=_run_command, platform=platform)
         if not current["installed"]:
-            print("尚未安装后台服务。")
+            print(t(lang, "service.absent"))
         elif current["running"]:
-            print(f"后台服务运行中（进程号 {current['pid']}）。")
+            print(t(lang, "service.running", pid=current["pid"]))
         else:
-            print("后台服务已安装，当前未运行。")
+            print(t(lang, "service.inactive"))
         if current["stale"]:
-            print(f"后台服务的 Python 路径已失效，请运行 {command} install")
+            print(t(lang, "service.stale", command=command))
     else:
         service.control(home, action, runner=_run_command, platform=platform)
-        print(f"已请求{_ACTIONS[action]}。")
+        print(t(lang, "service.requested", action=t(lang, f"service.{action}")))
     return 0

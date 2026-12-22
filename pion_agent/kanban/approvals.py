@@ -6,15 +6,12 @@ from pion_agent.approval import _REQUIRED_APPROVAL, ApprovalManager, Risk
 from pion_agent.config import Config
 from pion_agent.console import BackendError
 from pion_agent.console.transport import SocketBackend
+from pion_agent.i18n import resolve_language, t
 from pion_agent.kanban.db import StaleRun
 from pion_agent.paths import Home
 from pion_agent.tools.registry import ToolContext
 
-_REASONS = {
-    "deny": "主人拒绝",
-    "timeout": "批准超时",
-    "undeliverable": "无法送达批准请求",
-}
+_DENIALS = frozenset({"deny", "timeout", "undeliverable"})
 
 
 async def _ignore_event(event: dict) -> None:
@@ -41,7 +38,7 @@ class RemoteApprovals(ApprovalManager):
         finally:
             await backend.close()
         outcome = response.get("outcome")
-        return outcome if outcome == "once" or outcome in _REASONS else "undeliverable"
+        return outcome if outcome == "once" or outcome in _DENIALS else "undeliverable"
 
     async def _decide(self, ctx: ToolContext, action: str, risk: Risk) -> str:
         if ctx.cancel.is_set():
@@ -53,12 +50,13 @@ class RemoteApprovals(ApprovalManager):
             return "exempt"
         run = ctx.services["kanban_run"]
         board = run["board"]
+        lang = resolve_language(self._config.language)
         shown = self._redact(action, ctx)
         if len(shown) > 500:
-            shown = shown[:500] + "…（已截断）"
+            shown = shown[:500] + t(lang, "approval.truncated")
         params = {
             "board": board.slug, "task_id": run["task_id"], "profile": self._home.profile,
-            "action": shown, "reason": self._redact(risk.reason, ctx),
+            "action": shown, "reason": self._redact(risk.display_reason(lang), ctx),
         }
         path = os.environ.get("PION_AGENT_KANBAN_GATEWAY_SOCKET")
         outcome = (
@@ -68,7 +66,7 @@ class RemoteApprovals(ApprovalManager):
         if ctx.cancel.is_set():
             return "cancelled"
         if outcome != "once":
-            reason = f"操作没有获批：{shown}（{_REASONS[outcome]}）"
+            reason = t(lang, f"approval.kanban_{outcome}", action=shown)
             try:
                 board.block(run["task_id"], reason, actor=self._home.profile, run_id=run["run_id"])
                 self._denials.setdefault(ctx.session_id, []).append(reason)

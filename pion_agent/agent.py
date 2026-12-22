@@ -28,6 +28,7 @@ from pion_agent.hooks import (
     TurnEnd,
     TurnStart,
 )
+from pion_agent.i18n import localize_error, resolve_language, t
 from pion_agent.identity import Role
 from pion_agent.llm import (
     ChatModel,
@@ -86,7 +87,6 @@ class TurnResult:
 
 
 _REASONING_INTERVAL = 10.0
-_INTERRUPTED = "（已中断）"
 _INTERRUPTED_RESULT = '{"error": "interrupted"}'
 _OVERFLOW_MESSAGE = "对话内容超出了模型的上下文窗口，压缩后仍放不下。可以发送 /reset 开始新会话。"
 _USAGE_KEY = "compaction_usage"
@@ -410,16 +410,17 @@ class Agent:
         return cut
 
     async def compact(self, ctx: TurnContext, *, cancel: asyncio.Event | None = None) -> str:
+        lang = resolve_language(self._config.language)
         session = self._store.current_session(ctx.conversation_key)
         if session is None or session.role != ctx.role.value:
-            return "还没有会话。"
+            return t(lang, "chat.no_conversation")
         settings = self._settings
         with settings.use():
             operation = self._compact(
                 settings, self._config, session, *self._context(session.id), cancel,
             )
             count = await operation if cancel is None else await _until_cancelled(operation, cancel)
-        return f"已压缩：较早的 {count} 条消息归入摘要。" if count else "没有可压缩的内容。"
+        return t(lang, "chat.compacted", count=count) if count else t(lang, "chat.nothing_to_compact")
 
     def _save_usage(
         self, session_id: int, checkpoint: Checkpoint | None, covered_count: int,
@@ -533,7 +534,8 @@ class Agent:
         self, settings: _TurnSettings, config: Config, ctx: TurnContext, user_text: str, sink: TurnSink,
         cancel: asyncio.Event, *, images: Sequence[Path], max_iterations: int | None,
     ) -> TurnResult:
-        note = "出错了：无法完成对话"
+        lang = resolve_language(config.language)
+        note = t(lang, "chat.turn_failed")
         session = None
         turn_pending = False
         result = None
@@ -686,28 +688,29 @@ class Agent:
                 return result
 
             if cancel.is_set():
-                note = _INTERRUPTED
+                note = t(lang, "chat.interrupted")
                 result = TurnResult("cancelled", streamed_text())
             else:
-                note = f"已达到单轮迭代上限（{iteration_limit} 次），先停在这里。"
+                note = t(lang, "chat.iteration_limit", limit=iteration_limit)
                 result = TurnResult("error", "\n\n".join(output))
             return result
         except LLMError as error:
-            note = "出错了：" + error.user_message
+            note = t(lang, "chat.turn_error", error=localize_error(lang, error.user_message))
             result = TurnResult("error", streamed_text())
             return result
         except UserFacingError as error:
-            note = "出错了：" + str(error)
+            note = t(lang, "chat.turn_error", error=localize_error(lang, error))
             result = TurnResult("error", streamed_text())
             return result
         except asyncio.CancelledError:
-            note = _INTERRUPTED
+            note = t(lang, "chat.interrupted")
             result = TurnResult("cancelled", streamed_text())
             raise
         finally:
             try:
                 if session is not None and turn_pending:
-                    boundary = _turn_boundary("已中断" if note == _INTERRUPTED else "未完成")
+                    interrupted = result is not None and result.status == "cancelled"
+                    boundary = _turn_boundary("已中断" if interrupted else "未完成")
                     if partial:
                         boundary["content"] = "".join(partial) + "\n\n" + boundary["content"]
                     self._store.append(session.id, boundary)

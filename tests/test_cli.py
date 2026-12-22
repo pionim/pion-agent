@@ -18,7 +18,8 @@ def _request(home, user_id="user-1", name="小明", channel="fake"):
     return code
 
 
-def test_no_command_prints_help_and_returns_2(capsys):
+def test_no_command_prints_help_and_returns_2(capsys, home):
+    update_config(home, "language", "zh")
     assert main([]) == 2
     out = capsys.readouterr().out
     assert all(word in out for word in ("用法", "--profile", "chat", "pairing", "owner", "model"))
@@ -285,3 +286,46 @@ def test_pairing_revoke_group(home, capsys):
     assert identity.role("fake", "g1") is Role.RESTRICTED
     assert main(["pairing", "revoke", "fake", "g1", "--group"]) == 1
     assert "没有找到已批准的群：g1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("saved", "preferred", "locale", "expected"), [
+    ("zh", "en", "C", "还没有配置对话模型，请运行 pion-agent setup"),
+    ("en", "zh", "zh_CN.UTF-8", "No chat model is configured."),
+    (None, "zh", "C", "还没有配置对话模型，请运行 pion-agent setup"),
+    (None, None, "zh_CN.UTF-8", "还没有配置对话模型，请运行 pion-agent setup"),
+    (None, None, "fr_FR.UTF-8", "No chat model is configured."),
+    (None, "invalid", None, "No chat model is configured."),
+])
+def test_chat_language_fallback(home, monkeypatch, capsys, saved, preferred, locale, expected):
+    for name in ("PION_AGENT_LANG", "LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    if saved:
+        update_config(home, "language", saved)
+    if preferred:
+        monkeypatch.setenv("PION_AGENT_LANG", preferred)
+    if locale:
+        monkeypatch.setenv("LANG", locale)
+    assert main(["chat", "--plain"]) == 1
+    assert expected in capsys.readouterr().err
+    assert main(["--help"]) == 0
+    help_text = capsys.readouterr().out
+    assert ("在本机终端对话" if expected.startswith("还") else "Chat in the local terminal") in help_text
+
+
+def test_english_management_preserves_user_data_and_formats_errors(home, capsys):
+    update_config(home, "language", "en")
+    code = _request(home, name="测试 {name}")
+    assert main(["pairing", "approve", "fake", code, "--owner"]) == 0
+    assert "Approved 测试 {name} (fake) and made them an owner." in capsys.readouterr().out
+    assert main(["pairing", "approve", "fake", code]) == 1
+    assert "The pairing code is invalid or has expired" in capsys.readouterr().err
+    assert main(["owner", "--help"]) == 0
+    assert "List owners" in capsys.readouterr().out
+
+
+def test_english_doctor_formats_nested_model_error(home, capsys):
+    update_config(home, "language", "en")
+    assert main(["doctor"]) == 1
+    output = capsys.readouterr().out
+    assert "✓ config.yaml parsed successfully" in output
+    assert "✗ Chat model configuration: No chat model is configured." in output

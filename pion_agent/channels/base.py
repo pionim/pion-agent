@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import Lang, t
 from pion_agent.identity import Role
 
 
@@ -79,11 +80,16 @@ class MessageHandler(Protocol):
     async def on_interaction(self, interaction: Interaction) -> None: ...
 
 
+class AttachmentTooLarge(UserFacingError):
+    pass
+
+
 class ChannelFatal(UserFacingError):
     """渠道无法继续运行。"""
 
 
 class Channel(ABC):
+    language: Lang = "zh"
     name: str
     supports_buttons: bool = False
     can_prompt: bool = True
@@ -132,13 +138,13 @@ class Channel(ABC):
         pass
 
     async def download(self, attachment: Attachment, dest: Path, *, max_bytes: int) -> None:
-        raise UserFacingError("这个渠道不支持接收文件")
+        raise UserFacingError(t(self.language, "channel.receive_unsupported"))
 
     async def send_image(self, chat_id: str, path: Path, caption: str | None = None) -> None:
-        await self.send_text(chat_id, f"（这个渠道不能发送文件）{caption or ''} {path}")
+        await self.send_text(chat_id, t(self.language, "channel.send_unsupported", caption=caption or "", path=path))
 
     async def send_file(self, chat_id: str, path: Path, caption: str | None = None) -> None:
-        await self.send_text(chat_id, f"（这个渠道不能发送文件）{caption or ''} {path}")
+        await self.send_text(chat_id, t(self.language, "channel.send_unsupported", caption=caption or "", path=path))
 
     async def send_voice(self, chat_id: str, path: Path, caption: str | None = None) -> None:
         await self.send_file(chat_id, path, caption)

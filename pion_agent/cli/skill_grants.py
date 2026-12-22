@@ -12,10 +12,12 @@ from pion_agent.config import (
     group_toolsets_for,
     load_config,
     load_secrets,
+    profile_language,
     set_skill_grant,
 )
 from pion_agent.errors import UserFacingError
 from pion_agent.grants import chat_grant, known_group_keys, unenforceable
+from pion_agent.i18n import Lang, resolve_language, t
 from pion_agent.identity import Identity, Role
 from pion_agent.paths import DEFAULT_PROFILE, Home
 from pion_agent.skills import SkillLibrary
@@ -23,61 +25,55 @@ from pion_agent.tools import build_registry
 from pion_agent.tools.registry import configured_mcp_toolsets
 
 WRITE_ACTIONS = frozenset({"add", "remove", "set", "unset"})
-_SOURCE_LABELS = {
-    "global": "全局清单",
-    "group": "群专属清单",
-    "group_defaults": "群默认清单",
-    "group_defaults_empty": "群默认配置下的空清单",
-    "dm": "私聊专属清单",
-    "subagent": "子 agent 清单",
-    "unset": "默认不限",
-}
+
 
 
 def toolset_enable_hint(
     home: Home, config: Config, toolset: str, *, flag: str = "", group_key: str | None = None,
 ) -> str:
+    lang = resolve_language(config.language)
     if group_key is not None:
         if group_key not in config.group_toolsets:
             inherited = group_toolsets_for(config, *group_key.split(":", 1))
             names = list(dict.fromkeys((*inherited, toolset)))
             value = yaml.safe_dump(names, default_flow_style=True, allow_unicode=True).strip()
-            return f"请配置 groups.{group_key}.toolsets: {value}。"
-        return f"请在 groups.{group_key}.toolsets 中启用 {toolset}。"
+            return t(lang, 'skill_grants.group_default_hint', group=group_key, value=value)
+        return t(lang, 'skill_grants.group_toolset_hint', group=group_key, toolset=toolset)
     command = ["pion-agent"]
     if home.profile != DEFAULT_PROFILE:
         command.extend(("--profile", home.profile))
     command.extend(("toolsets", "enable", toolset))
     if flag:
         command.append(flag)
-    return f"可运行 {shlex.join(command)}。"
+    return t(lang, 'skill_grants.enable_hint', command=shlex.join(command))
 
 
-def register(subcommands) -> None:
-    parser = subcommands.add_parser("grant", help="查看和管理技能授权")
-    actions = parser.add_subparsers(dest="grant_action", title="操作", required=True)
-    actions.add_parser("list", help="列出已设置的授权范围")
+def register(subcommands, *, lang: Lang = "zh") -> None:
+    parser = subcommands.add_parser("grant", help=t(lang, 'skill_grants.manage'))
+    actions = parser.add_subparsers(dest="grant_action", title=t(lang, 'skill_grants.actions'), required=True)
+    actions.add_parser("list", help=t(lang, 'skill_grants.list'))
     for action, label in (
-        ("show", "查看生效清单"), ("add", "添加技能"), ("remove", "移除技能"),
-        ("set", "设置清单"), ("unset", "删除清单设置"),
+        ("show", t(lang, 'skill_grants.show')), ("add", t(lang, 'skill_grants.add')), ("remove", t(lang, 'skill_grants.remove')),
+        ("set", t(lang, 'skill_grants.set')), ("unset", t(lang, 'skill_grants.unset')),
     ):
         command = actions.add_parser(action, help=label)
         scope = command.add_mutually_exclusive_group(required=True)
         for name in ("global", "group-default", "subagent"):
             scope.add_argument(f"--{name}", dest="scope", action="store_const", const=name)
-        scope.add_argument("--group", metavar="渠道:chat_id")
-        scope.add_argument("--dm", metavar="渠道:chat_id")
+        scope.add_argument("--group", metavar=t(lang, 'skill_grants.scope'))
+        scope.add_argument("--dm", metavar=t(lang, 'skill_grants.scope'))
         if action in ("add", "remove", "set"):
-            command.add_argument("names", nargs="*" if action == "set" else "+", metavar="技能名")
+            command.add_argument("names", nargs="*" if action == "set" else "+", metavar=t(lang, 'skill_grants.skill_name'))
 
 
-def _summary(names: Collection[str] | None) -> str:
+def _summary(names: Collection[str] | None, lang: Lang) -> str:
     if names is None or "*" in names:
-        return "全部"
-    return "、".join(sorted(names)) or "空清单"
+        return t(lang, 'skill_grants.all')
+    return "、".join(sorted(names)) or t(lang, 'skill_grants.empty')
 
 
 def _list(config: Config, out) -> None:
+    lang = resolve_language(config.language)
     entries = [
         ("--global", config.skills_allow),
         ("--group-default", config.group_default_skills),
@@ -87,18 +83,18 @@ def _list(config: Config, out) -> None:
     ]
     configured = [(scope, names) for scope, names in entries if names is not None]
     for scope, names in configured:
-        print(f"{scope}：{_summary(names)}", file=out)
+        print(f"{scope}：{_summary(names, lang)}", file=out)
     if not configured:
-        print("尚未设置技能授权清单。", file=out)
+        print(t(lang, 'skill_grants.no_lists'), file=out)
 
 
-def _target(args) -> tuple[str, str | None, str, str]:
+def _target(args, lang: Lang) -> tuple[str, str | None, str, str]:
     if args.scope is not None:
         return args.scope, None, "", ""
     scope, key = ("group", args.group) if args.group is not None else ("dm", args.dm)
     channel, _, chat_id = key.partition(":")
     if not channel or not chat_id or any(char.isspace() for char in key):
-        raise UserFacingError("会话必须使用 渠道:chat_id 格式")
+        raise UserFacingError(t(lang, 'skill_grants.invalid_scope'))
     return scope, key, channel, chat_id
 
 
@@ -128,6 +124,7 @@ def _effective(
 def _show(
     home: Home, config: Config, scope: str, channel: str, chat_id: str, role: Role, out,
 ) -> None:
+    lang = resolve_language(config.language)
     names, source = _effective(config, scope, channel, chat_id, role)
     builtin = set(build_registry().toolsets())
     registered = builtin | configured_mcp_toolsets(config)
@@ -137,21 +134,21 @@ def _show(
         toolsets = registered if config.owner_toolsets is None else config.owner_toolsets
     else:
         toolsets = config.restricted_toolsets
-    print(f"生效清单：{_summary(names)}", file=out)
-    print(f"来源：{_SOURCE_LABELS[source]}", file=out)
-    print(f"工具集：{_summary(toolsets)}", file=out)
+    print(t(lang, 'skill_grants.effective', skills=_summary(names, lang)), file=out)
+    print(t(lang, 'skill_grants.source', scope=t(lang, f"skill_grants.scope_{source}")), file=out)
+    print(t(lang, 'skill_grants.toolsets', toolsets=_summary(toolsets, lang)), file=out)
     if names is not None and (unsafe := unenforceable(toolsets, builtin)):
-        print(f"这些工具集无法强制执行技能授权：{'、'.join(unsafe)}", file=out)
+        print(t(lang, 'skill_grants.unsafe', toolsets=("、" if lang == "zh" else ", ").join(unsafe)), file=out)
     if names and "skills" not in toolsets:
-        print("未启用 skills 工具集，清单不会生效。", file=out)
+        print(t(lang, 'skill_grants.inactive'), file=out)
     library = SkillLibrary(home.skills_dir, env=os.environ | load_secrets(home),
                            toolsets=registered.intersection(toolsets))
     skills, _ = library.with_allowed(names).scan()
     if names is not None:
-        _warn_missing(names - {skill.name for skill in skills}, out)
+        _warn_missing(names - {skill.name for skill in skills}, out, lang)
     for skill in skills:
         if skill.missing:
-            print(f"{skill.name} 缺少：{'、'.join(skill.missing)}", file=out)
+            print(t(lang, 'skill_grants.missing', name=skill.name, requirements=("、" if lang == "zh" else ", ").join(skill.missing)), file=out)
         for item in skill.missing:
             if item.startswith("toolset: "):
                 toolset = item.removeprefix("toolset: ")
@@ -167,12 +164,13 @@ def _show(
                 print(f"  {hint}", file=out)
 
 
-def _warn_missing(names: Collection[str], out) -> None:
+def _warn_missing(names: Collection[str], out, lang: Lang) -> None:
     if names:
-        print(f"没有安装：{'、'.join(sorted(names))}", file=out)
+        print(t(lang, 'skill_grants.not_installed', skills=("、" if lang == "zh" else ", ").join(sorted(names))), file=out)
 
 
 def _report_changed_group_grants(before: Config, after: Config, groups: Collection[str], out) -> None:
+    lang = resolve_language(before.language)
     for key in sorted(groups):
         channel, _, chat_id = key.partition(":")
         if not channel or not chat_id:
@@ -180,10 +178,11 @@ def _report_changed_group_grants(before: Config, after: Config, groups: Collecti
         old, _ = chat_grant(before, "group", channel, chat_id, Role.RESTRICTED)
         new, _ = chat_grant(after, "group", channel, chat_id, Role.RESTRICTED)
         if old != new:
-            print(f"群 {key}：{_summary(new)}", file=out)
+            print(t(lang, 'skill_grants.group', id=key, skills=_summary(new, lang)), file=out)
 
 
 def run(args, home: Home, out=sys.stdout) -> int:
+    lang = profile_language(home)
     from pion_agent.cli.main import _build_identity
 
     config = load_config(home)
@@ -191,7 +190,7 @@ def run(args, home: Home, out=sys.stdout) -> int:
     if action == "list":
         _list(config, out)
         return 0
-    scope, key, channel, chat_id = _target(args)
+    scope, key, channel, chat_id = _target(args, lang)
     identity = _build_identity(home, config)
     role = Role.OWNER if scope == "subagent" else Role.RESTRICTED
     if scope == "dm":
@@ -207,7 +206,7 @@ def run(args, home: Home, out=sys.stdout) -> int:
     else:
         current, _ = _effective(config, scope, channel, chat_id, role)
         if current is None:
-            raise UserFacingError("当前清单是全部，请用 skills grant set 设置明确的清单")
+            raise UserFacingError(t(lang, 'skill_grants.require_explicit'))
         names = sorted(current.union(args.names) if action == "add" else current.difference(args.names))
 
     groups = (
@@ -218,12 +217,12 @@ def run(args, home: Home, out=sys.stdout) -> int:
     installed, _ = SkillLibrary(home.skills_dir, env={}, toolsets=()).scan() if names else ([], [])
     set_skill_grant(home, scope, key, names)
     if scope == "group" and not identity.group_approved(channel, chat_id):
-        print(f"群 {key} 尚未批准。", file=out)
+        print(t(lang, 'skill_grants.group_unapproved', id=key), file=out)
     if names is None:
-        print("已删除此层设置，恢复继承。", file=out)
+        print(t(lang, 'skill_grants.restored'), file=out)
         if groups:
             _report_changed_group_grants(config, load_config(home), groups, out)
     else:
-        print(f"已设置技能授权：{_summary(names)}", file=out)
-        _warn_missing(set(names) - {"*"} - {skill.name for skill in installed}, out)
+        print(t(lang, 'skill_grants.set_result', skills=_summary(names, lang)), file=out)
+        _warn_missing(set(names) - {"*"} - {skill.name for skill in installed}, out, lang)
     return 0

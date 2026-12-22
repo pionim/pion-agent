@@ -73,11 +73,11 @@ install_log="$HOME/.pion-agent/install.log"
 # 一致或可快进时成功；仓库为空、不可达或被测提交不在其历史中时失败。
 # 两种结果都接受，但必须如实传回：成功要有结果行，失败要有 update 的报错。
 if [ "$rc" -eq 0 ]; then
-  grep -Eq "已是最新|已更新到" "$install_log" \
+  grep -Eq "Already up to date|Updated to" "$install_log" \
     || { echo "错误：第二次运行成功但没有看到 update 的结果" >&2; exit 1; }
 else
   grep -Fq "Install log: $install_log" "$HOME/second.log" \
-    && grep -Eq "fatal:|无法快进更新|失败：" "$HOME/second.log" \
+    && grep -Eq "fatal:|cannot fast-forward|[Ff]ailed|Could not" "$HOME/second.log" \
     || { echo "错误：第二次运行失败但没有看到 update 的报错" >&2; exit 1; }
 fi
 echo "第二次运行断言通过（退出码 $rc）"

@@ -10,6 +10,7 @@ from pion_agent.cron.jobs import NO_DELIVERY, JobStore, Origin, Run
 from pion_agent.cron.schedule import parse_schedule
 from pion_agent.errors import UserFacingError
 from pion_agent.grants import chat_grant
+from pion_agent.i18n import Lang, resolve_language, t
 from pion_agent.identity import Role
 from pion_agent.store import Store
 from pion_agent.tools.cron import (
@@ -21,26 +22,27 @@ from pion_agent.tools.cron import (
 )
 
 
-def register(commands) -> None:
-    parser = commands.add_parser("cron", help="管理定时任务")
-    actions = parser.add_subparsers(dest="action", required=True, title="操作")
-    listing = actions.add_parser("list", help="列出定时任务")
-    listing.add_argument("--all", action="store_true", help="包括已完成的任务")
-    add = actions.add_parser("add", help="创建定时任务")
-    add.add_argument("--schedule", required=True, metavar="时间")
-    add.add_argument("--prompt", required=True, metavar="提示词")
-    add.add_argument("--name", metavar="名字")
-    add.add_argument("--skill", action="append", default=[], metavar="名字")
-    add.add_argument("--deliver", metavar="目标", help="渠道:dm|group:对话标识，或 none（不投递）")
+def register(commands, *, lang: Lang = "zh") -> None:
+    parser = commands.add_parser("cron", help=t(lang, "cli.cron"))
+    actions = parser.add_subparsers(dest="action", required=True, title=t(lang, 'cron.actions'))
+    listing = actions.add_parser("list", help=t(lang, 'cron.list'))
+    listing.add_argument("--all", action="store_true", help=t(lang, 'cron.include_completed'))
+    add = actions.add_parser("add", help=t(lang, 'cron.add'))
+    add.add_argument("--schedule", required=True, metavar=t(lang, 'cron.schedule'))
+    add.add_argument("--prompt", required=True, metavar=t(lang, 'cron.prompt'))
+    add.add_argument("--name", metavar=t(lang, 'cron.name'))
+    add.add_argument("--skill", action="append", default=[], metavar=t(lang, 'cron.skill'))
+    add.add_argument("--deliver", metavar=t(lang, 'cron.target'), help=t(lang, 'cron.target_help'))
     for action, help_text in (
-        ("show", "查看任务详情与最近的运行记录"), ("pause", "暂停"),
-        ("resume", "恢复"), ("remove", "删除"), ("run", "标记立即运行"),
+        ("show", t(lang, 'cron.show')), ("pause", t(lang, 'cron.pause')),
+        ("resume", t(lang, 'cron.resume')), ("remove", t(lang, 'cron.remove')), ("run", t(lang, 'cron.run')),
     ):
         command = actions.add_parser(action, help=help_text)
         command.add_argument("job_id", metavar="ID")
 
 
 def _target(value, config, identity) -> tuple[str, str, str]:
+    lang = resolve_language(config.language)
     if value == "none":
         return NO_DELIVERY
     if value is None:
@@ -54,11 +56,11 @@ def _target(value, config, identity) -> tuple[str, str, str]:
 
     parts = value.split(":", 2)
     if len(parts) != 3 or parts[1] not in ("dm", "group") or not parts[2].strip():
-        raise UserFacingError("--deliver 的格式应为 渠道:dm|group:对话标识，或使用 --deliver none")
+        raise UserFacingError(t(lang, 'cron.target_invalid'))
     channel, kind, chat_id = parts
     if channel not in ("pion", "telegram", "feishu") or not getattr(config, channel).enabled:
         raise UserFacingError(
-            "--deliver 必须指定已启用的Pion IM、飞书或 Telegram 渠道，也可用 --deliver none"
+            t(lang, 'cron.target_disabled')
         )
     return channel, kind, chat_id
 
@@ -101,36 +103,35 @@ def _latest_reply(home, records: list[Run], values) -> str:
 
 
 def _show(store: JobStore, job, tz: tzinfo, out, home, config) -> None:
+    lang = resolve_language(config.language)
     def when(value: datetime | None) -> str:
         return value.astimezone(tz).isoformat(sep=" ", timespec="seconds") if value else "—"
 
     item = format_job(job, tz=tz)
     print(_line(item), file=out)
-    print(f"提示词：{job.prompt}", file=out)
-    print(f"技能：{', '.join(job.skills) or '无'}", file=out)
-    print(f"投递目标：{item['deliver']}", file=out)
+    print(t(lang, 'cron.prompt_value', prompt=job.prompt), file=out)
+    print(t(lang, 'cron.skills', skills=', '.join(job.skills) or t(lang, 'cron.none')), file=out)
+    print(t(lang, 'cron.delivery', target=item['deliver']), file=out)
     origin = job.origin
-    print(f"创建者：{origin.sender_name}（{origin.channel}:{origin.sender_id}，{origin.role}）",
+    print(t(lang, 'cron.creator', name=origin.sender_name, channel=origin.channel, id=origin.sender_id, role=origin.role),
           file=out)
     records = store.runs(job.id, limit=None)
     if not records:
-        print("还没有运行记录", file=out)
+        print(t(lang, 'cron.no_records'), file=out)
     values = redaction_values(home, config) if records else ()
     for record in records[:10]:
-        delivery = "不投递" if record.delivery == "none" else record.delivery
+        delivery = t(lang, 'cron.no_delivery') if record.delivery == "none" else record.delivery
         print(
-            f"计划 {when(record.scheduled_at)} · 开始 {when(record.started_at)} · "
-            f"结束 {when(record.finished_at)} · 状态 {record.status} · "
-            f"补跑 {'是' if record.catch_up else '否'} · 投递 {delivery} · "
-            f"说明 {redact_secrets(record.detail, values) if record.detail else '无'}", file=out,
+            t(lang, 'cron.record', scheduled=when(record.scheduled_at), started=when(record.started_at), ended=when(record.finished_at), status=record.status, catch_up=t(lang, 'cron.yes') if record.catch_up else t(lang, 'cron.no'), delivery=delivery, detail=redact_secrets(record.detail, values) if record.detail else t(lang, 'cron.none')), file=out,
         )
     reply = _latest_reply(home, records, values)
     if reply:
-        suffix = "\n…（已截断）" if len(reply) > 2000 else ""
-        print(f"最近运行的回复：\n{reply[:2000]}{suffix}", file=out)
+        suffix = t(lang, 'cron.truncated') if len(reply) > 2000 else ""
+        print(t(lang, 'cron.recent_reply', reply=reply[:2000], suffix=suffix), file=out)
 
 
 def run(args, home, config, identity, out=sys.stdout) -> int:
+    lang = resolve_language(config.language)
     store = JobStore(home.cron_dir, max_jobs=config.cron_max_jobs)
     tz = job_timezone(config)
     try:
@@ -138,13 +139,13 @@ def run(args, home, config, identity, out=sys.stdout) -> int:
             jobs = store.list(include_completed=args.all)
             for job in jobs:
                 item = format_job(job, tz=tz)
-                suffix = "  不投递" if job.deliver == NO_DELIVERY else ""
+                suffix = t(lang, 'cron.no_delivery_suffix') if job.deliver == NO_DELIVERY else ""
                 print(_line(item) + suffix, file=out)
             if not jobs:
-                print("还没有定时任务", file=out)
+                print(t(lang, 'cron.empty'), file=out)
         elif args.action == "add":
             if not args.prompt.strip() or (args.name is not None and not args.name.strip()):
-                raise UserFacingError("--prompt 与 --name 需要非空文字")
+                raise UserFacingError(t(lang, 'cron.required'))
             now = datetime.now(tz)
             job = store.create(
                 name=args.name or args.prompt[:20], prompt=args.prompt,
@@ -156,10 +157,10 @@ def run(args, home, config, identity, out=sys.stdout) -> int:
             if args.skill:
                 allowed, _ = chat_grant(config, "dm", "local", "local", Role.OWNER)
                 if allowed is not None and (ungranted := sorted(set(args.skill) - allowed)):
-                    print("本机定时任务未授权这些技能：" + "、".join(ungranted), file=out)
+                    print(t(lang, 'cron.grants_missing') + "、".join(ungranted), file=out)
             if args.deliver is None and job.deliver == NO_DELIVERY:
                 print(
-                    f"没有主对话，结果只记入运行记录，可用 pion-agent cron show {job.id} 查看。",
+                    t(lang, 'cron.no_home_chat', id=job.id),
                     file=out,
                 )
         else:
@@ -172,11 +173,11 @@ def run(args, home, config, identity, out=sys.stdout) -> int:
                 job = manage_job(store, job, args.action, max_jobs=config.cron_max_jobs)
                 print(_line(format_job(job, tz=tz)), file=out)
                 if args.action == "remove":
-                    print("已删除定时任务", file=out)
+                    print(t(lang, 'cron.removed'), file=out)
                 if args.action == "run":
                     print(run_message(job), file=out)
                     if not _gateway_running(home.console_socket):
-                        print("网关未运行，任务会在网关启动后执行", file=out)
+                        print(t(lang, 'cron.gateway_stopped'), file=out)
     except UserFacingError as error:
         print(error, file=out)
         return 1

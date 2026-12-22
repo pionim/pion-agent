@@ -1,6 +1,5 @@
 import asyncio
 import importlib.util
-import os
 import re
 import subprocess
 import sys
@@ -30,7 +29,7 @@ from pion_agent.config import (
     update_config,
 )
 from pion_agent.errors import UserFacingError
-from pion_agent.i18n import Lang, detect_language, localize_error, t
+from pion_agent.i18n import Lang, localize_error, resolve_language, t
 from pion_agent.llm import LLMError
 from pion_agent.media_models import (
     LOCAL_TRANSCRIPTION_PROVIDER,
@@ -82,8 +81,8 @@ class _TerminalIO:
         print(text, flush=True)
 
 
-def register(commands) -> None:
-    commands.add_parser("setup", help=t("zh", "setup.help"))
+def register(commands, *, lang: Lang = "zh") -> None:
+    commands.add_parser("setup", help=t(lang, "setup.help"))
 
 
 def _required(io: SetupIO, prompt: str, *, default: str | None = None, secret=False) -> str:
@@ -392,10 +391,7 @@ def _offer_service(runtime: "Runtime", io: SetupIO, lang: Lang, install_service:
 
 
 async def _setup_language(runtime: "Runtime", io: SetupIO) -> Lang:
-    preferred = runtime.config.language or os.environ.get("PION_AGENT_LANG")
-    default = detect_language(os.environ)
-    if preferred in ("en", "zh"):
-        default = preferred
+    default = resolve_language(runtime.config.language)
     previous = io.lang
     io.lang = default
     try:
@@ -450,7 +446,7 @@ async def run_setup(
 
 async def run(runtime: "Runtime") -> int:
     io = _TerminalIO()
-    io.lang = detect_language(os.environ)
+    io.lang = resolve_language(runtime.config.language)
     try:
         installer = None
         if service_cmd.platform in ("darwin", "linux"):

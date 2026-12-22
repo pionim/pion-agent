@@ -3,6 +3,7 @@ import sys
 from pion_agent import service
 from pion_agent.config import load_config
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import Lang, localize_error, resolve_language, t
 from pion_agent.profiles import (
     _BUILT_IN_CHANNELS,
     _existing_home,
@@ -14,39 +15,40 @@ from pion_agent.profiles import (
 from pion_agent.skills import SkillLibrary
 
 
-def register(commands) -> None:
-    parser = commands.add_parser("profile", help="管理独立的 profile")
-    subcommands = parser.add_subparsers(dest="profile_command", title="子命令", required=True)
-    subcommands.add_parser("list", help="列出 profile")
-    create = subcommands.add_parser("create", help="创建空白 profile")
-    create.add_argument("name", metavar="名字")
-    clone = subcommands.add_parser("clone", help="克隆 profile 的设置")
-    clone.add_argument("source", metavar="源")
-    clone.add_argument("target", metavar="新名")
-    clone.add_argument("--with-memory", action="store_true", help="同时复制记忆")
-    delete = subcommands.add_parser("delete", help="永久删除 profile")
-    delete.add_argument("name", metavar="名字")
-    delete.add_argument("--yes", action="store_true", help="确认永久删除")
-    show = subcommands.add_parser("show", help="查看 profile 详情")
-    show.add_argument("name", metavar="名字")
+def register(commands, *, lang: Lang = "zh") -> None:
+    parser = commands.add_parser("profile", help=t(lang, "cli.profile"))
+    subcommands = parser.add_subparsers(dest="profile_command", title=t(lang, 'profile.subcommands'), required=True)
+    subcommands.add_parser("list", help=t(lang, 'profile.list'))
+    create = subcommands.add_parser("create", help=t(lang, 'profile.create'))
+    create.add_argument("name", metavar=t(lang, 'profile.name'))
+    clone = subcommands.add_parser("clone", help=t(lang, 'profile.clone'))
+    clone.add_argument("source", metavar=t(lang, 'profile.source'))
+    clone.add_argument("target", metavar=t(lang, 'profile.target'))
+    clone.add_argument("--with-memory", action="store_true", help=t(lang, 'profile.copy_memory'))
+    delete = subcommands.add_parser("delete", help=t(lang, 'profile.delete'))
+    delete.add_argument("name", metavar=t(lang, 'profile.name'))
+    delete.add_argument("--yes", action="store_true", help=t(lang, 'profile.confirm'))
+    show = subcommands.add_parser("show", help=t(lang, 'profile.show'))
+    show.add_argument("name", metavar=t(lang, 'profile.name'))
 
 
-def _confirm_delete(name: str) -> None:
+def _confirm_delete(name: str, lang: Lang) -> None:
     if not sys.stdin.isatty():
-        raise UserFacingError("非交互终端需要用 --yes 确认永久删除")
-    print(f"将删除 profile {name} 的配置、密钥、记忆与会话，此操作不可恢复。")
+        raise UserFacingError(t(lang, 'profile.require_yes'))
+    print(t(lang, 'profile.delete_warning', name=name))
     try:
-        reply = input("请输入完整的 profile 名确认：")
+        reply = input(t(lang, 'profile.delete_prompt'))
     except (EOFError, KeyboardInterrupt):
-        raise UserFacingError("已取消删除") from None
+        raise UserFacingError(t(lang, 'profile.cancelled')) from None
     if reply != name:
-        raise UserFacingError("名字不匹配，已取消删除")
+        raise UserFacingError(t(lang, 'profile.mismatch'))
 
 
 def _show(name: str) -> None:
     home = _existing_home(name)
     config = load_config(home)
-    chat = f"{config.chat.provider}/{config.chat.model}" if config.chat else "未配置"
+    lang = resolve_language(config.language)
+    chat = f"{config.chat.provider}/{config.chat.model}" if config.chat else t(lang, 'profile.unconfigured')
     channels = [channel for channel in _BUILT_IN_CHANNELS if getattr(config, channel).enabled]
     channels.extend(
         channel for channel, settings in config.raw.get("channels", {}).items()
@@ -59,35 +61,35 @@ def _show(name: str) -> None:
     except FileNotFoundError:
         size = 0
     except OSError:
-        raise UserFacingError("无法读取会话库大小，请检查主目录权限") from None
-    print(f"路径：{home.root}")
-    print(f"对话模型：{chat}")
-    print(f"启用的渠道：{'、'.join(channels) or '无'}")
-    print(f"技能数：{len(skills)}")
-    print(f"会话库大小：{size} 字节")
+        raise UserFacingError(t(lang, 'profile.state_size_error')) from None
+    print(t(lang, 'profile.path', path=home.root))
+    print(t(lang, 'profile.chat', model=chat))
+    print(t(lang, 'profile.channels', channels=("、" if lang == "zh" else ", ").join(channels) or t(lang, 'profile.none')))
+    print(t(lang, 'profile.skills', count=len(skills)))
+    print(t(lang, 'profile.state_size', size=size))
 
 
-def run(args) -> int:
+def run(args, *, lang: Lang) -> int:
     if args.profile_command == "list":
         for profile in list_profiles():
-            configured = "已配置" if profile.configured else "未配置"
+            configured = t(lang, 'profile.configured') if profile.configured else t(lang, 'profile.unconfigured')
             pid = profile.running_pid
-            status = f"运行中（进程号 {pid or '未知'}）" if pid is not None else "未运行"
+            status = t(lang, 'profile.running', pid=pid or t(lang, 'profile.unknown')) if pid is not None else t(lang, 'profile.stopped')
             print(f"{profile.name}  {profile.home.root}  {configured}  {status}")
     elif args.profile_command == "create":
         home = create_profile(args.name)
-        print(f"已创建 profile {home.profile}：{home.root}")
-        print(f"请运行 pion-agent --profile {home.profile} setup")
+        print(t(lang, 'profile.created', profile=home.profile, path=home.root))
+        print(t(lang, 'profile.setup', profile=home.profile))
     elif args.profile_command == "clone":
         home, hints = clone_profile(args.source, args.target, with_memory=args.with_memory)
-        print(f"已克隆到 profile {home.profile}：{home.root}")
+        print(t(lang, 'profile.cloned', profile=home.profile, path=home.root))
         for hint in hints:
-            print(hint)
+            print(localize_error(lang, hint))
     elif args.profile_command == "delete":
         if not args.yes:
-            _confirm_delete(args.name)
+            _confirm_delete(args.name, lang)
         delete_profile(args.name, service_installed=service.is_installed)
-        print(f"已删除 profile {args.name}")
+        print(t(lang, 'profile.removed', profile=args.name))
     else:
         _show(args.name)
     return 0

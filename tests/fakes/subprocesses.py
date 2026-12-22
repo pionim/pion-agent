@@ -7,7 +7,7 @@ SUBPROCESS_TIMEOUT = 60
 def subprocess_env():
     return {
         key: os.environ[key]
-        for key in ("PATH", "HOME", "TMPDIR", "LANG", "PION_AGENT_HOME", "PION_AGENT_PROFILE")
+        for key in ("PATH", "HOME", "TMPDIR", "LANG", "PION_AGENT_LANG", "PION_AGENT_HOME", "PION_AGENT_PROFILE")
         if key in os.environ
     }
 

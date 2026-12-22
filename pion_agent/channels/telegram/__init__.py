@@ -33,6 +33,7 @@ from pion_agent.channels.telegram.channel import (
 from pion_agent.channels.telegram.client import TelegramClient
 from pion_agent.config import Config
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import resolve_language
 from pion_agent.paths import Home
 
 
@@ -47,7 +48,9 @@ def factory(home: Home, config: Config, secrets: dict[str, str]) -> TelegramChan
     if telegram.mode == "webhook" and not webhook_secret:
         raise UserFacingError(_MISSING_WEBHOOK_SECRET)
     client = TelegramClient(token, api_base=telegram.api_base)
-    return TelegramChannel(home, telegram, client, webhook_secret=webhook_secret)
+    channel = TelegramChannel(home, telegram, client, webhook_secret=webhook_secret)
+    channel.language = resolve_language(config.language)
+    return channel
 
 
 register_channel("telegram", factory)

@@ -16,7 +16,7 @@ import yaml
 
 from pion_agent.apikeys import redactable_values
 from pion_agent.errors import UserFacingError
-from pion_agent.i18n import Lang
+from pion_agent.i18n import Lang, resolve_language, t
 from pion_agent.mcp.config import (
     McpServerConfig,
     parse_mcp_servers,
@@ -310,12 +310,13 @@ def _display_config_path(path: str) -> str:
 def unknown_config_warnings(config: Config) -> tuple[str, ...]:
     if not config.unknown_keys:
         return ()
+    lang = resolve_language(config.language)
     messages = {}
     for prefix, key, siblings in _unknown_config_entries(config.raw, _CONFIG_KEYS):
         path = prefix + key
-        message = f"未识别的配置键 {_display_config_path(path)}，将被忽略"
+        message = t(lang, "config.unknown_key", path=_display_config_path(path))
         if suggestion := _config_key_suggestion(key, siblings):
-            message += f"，是否想写 {_display_config_path(prefix + suggestion)}？"
+            message += t(lang, "config.key_suggestion", path=_display_config_path(prefix + suggestion))
         messages[path] = message
     return tuple(messages[path] for path in config.unknown_keys)
 
@@ -398,6 +399,17 @@ def _read_config(home: Home) -> dict:
         location = f"（第 {mark.line + 1} 行）" if mark is not None else ""
         raise UserFacingError(f"config.yaml 格式有误{location}：请检查 YAML 写法") from None
     return {} if raw is None else _mapping(raw, "config.yaml")
+
+
+def profile_language(home: Home) -> Lang:
+    # Help and repair commands must work even when the rest of the configuration is invalid.
+    try:
+        saved = _read_config(home).get("language")
+    except UserFacingError:
+        saved = None
+    if saved == "en" or saved == "zh":
+        return resolve_language(saved)
+    return resolve_language()
 
 
 def _providers(raw: dict) -> dict[str, ProviderConfig]:

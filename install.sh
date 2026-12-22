@@ -19,6 +19,9 @@ install_locale() {
 }
 
 detect_lang() {
+  case "${PION_AGENT_LANG:-}" in
+    en|zh) printf '%s\n' "$PION_AGENT_LANG"; return ;;
+  esac
   case "$(install_locale)" in
     [Zz][Hh]*) printf 'zh\n' ;;
     *) printf 'en\n' ;;

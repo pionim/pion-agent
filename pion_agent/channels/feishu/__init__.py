@@ -54,6 +54,7 @@ from pion_agent.channels.feishu.source import WebhookSource, WebsocketSource
 from pion_agent.channels.registry import register_channel
 from pion_agent.config import Config
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import resolve_language
 from pion_agent.paths import Home
 
 
@@ -78,7 +79,9 @@ def factory(home: Home, config: Config, secrets: dict[str, str]) -> FeishuChanne
     else:
         source = WebsocketSource(app_id, app_secret, domain=feishu.base_url)
     client = FeishuClient(app_id, app_secret, base_url=feishu.base_url)
-    return FeishuChannel(home, feishu, client, source)
+    channel = FeishuChannel(home, feishu, client, source)
+    channel.language = resolve_language(config.language)
+    return channel
 
 
 register_channel("feishu", factory)

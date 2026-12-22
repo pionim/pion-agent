@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pion_agent.channels.base import (
     Attachment,
+    AttachmentTooLarge,
     Button,
     Channel,
     ChannelFatal,
@@ -24,6 +25,7 @@ from pion_agent.channels.pion.client import BotAPIError, BotClient
 from pion_agent.channels.pion.webhook import WebhookReceiver
 from pion_agent.config import PionChannelConfig
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import t
 from pion_agent.paths import Home
 
 MAX_MESSAGE_CHARS = stream.MAX_MESSAGE_CHARS
@@ -185,7 +187,7 @@ class PionChannel(Channel):
             try:
                 events = await self._client.poll_events(cursor)
             except BotAPIError as error:
-                self._receive_error = "Pion IM收取消息失败。"
+                self._receive_error = t(self.language, 'pion.receive_failed')
                 _raise_if_fatal(error)
                 # BotClient 对代理返回的 5xx 也会给出 BotAPIError。
                 await self._sleep(delay)
@@ -250,10 +252,9 @@ class PionChannel(Channel):
             info = await self._client.get_file(attachment.file_id)
             await self._client.download(info["url"], dest, max_bytes=max_bytes)
         except BotAPIError as error:
-            message = "文件太大，超过下载上限" if error.code == "DOWNLOAD_TOO_LARGE" else (
-                "Pion IM文件下载失败"
-            )
-            raise UserFacingError(message) from None
+            if error.code == "DOWNLOAD_TOO_LARGE":
+                raise AttachmentTooLarge(t(self.language, "pion.download_limit")) from None
+            raise UserFacingError(t(self.language, "pion.download_failed")) from None
 
     async def send_image(self, chat_id: str, path: Path, caption: str | None = None) -> None:
         await self._client.send_media(chat_id, "image", path, caption)
@@ -264,7 +265,7 @@ class PionChannel(Channel):
         except BotAPIError as error:
             if error.code != "UNSUPPORTED_CONTENT_TYPE":
                 raise
-            await self.send_text(chat_id, f"（Pion IM暂不支持发送这类文件）{caption or ''} {path.name}")
+            await self.send_text(chat_id, t(self.language, 'pion.file_type', caption=caption or '', name=path.name))
 
     async def start_stream(self, chat_id: str) -> StreamHandle:
         return stream.PionStream(self._client, chat_id, max_chars=stream.MAX_STREAM_CHARS)
@@ -287,4 +288,4 @@ class PionChannel(Channel):
 
     async def check(self) -> str:
         bot = await self._get_me()
-        return f"Pion IM：已连接（机器人 {bot['name']}）"
+        return t(self.language, 'pion.connected', name=bot['name'])

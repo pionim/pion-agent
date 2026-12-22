@@ -3,6 +3,8 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 
+from pion_agent.i18n import Lang, t
+
 _logger = logging.getLogger(__name__)
 
 
@@ -16,7 +18,7 @@ class EditStream:
         *,
         max_chars: int,
         interval: float = 1.0,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.monotonic, lang: Lang = "zh",
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         if max_chars <= 0:
@@ -29,6 +31,7 @@ class EditStream:
         # 节流由下一次 append 或 finish 推进，无需休眠。
         self._lock = asyncio.Lock()
         self._text = ""
+        self._lang = lang
         self._message_id: str | None = None
         self._written = ""
         self._last_write = 0.0
@@ -47,7 +50,7 @@ class EditStream:
     async def finish(self, *, note: str | None = None) -> None:
         async with self._lock:
             if not self._text:
-                self._text = note or "（没有内容）"
+                self._text = note or t(self._lang, "channel.empty_stream")
             elif note:
                 await self._seal_overflow(final=True)
                 if len(self._text) + 2 + len(note) <= self._max_chars:

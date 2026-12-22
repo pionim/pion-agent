@@ -15,6 +15,7 @@ from weakref import WeakValueDictionary
 from pion_agent.agent import Agent, TurnContext, _until_cancelled
 from pion_agent.channels.base import (
     Attachment,
+    AttachmentTooLarge,
     Channel,
     Command,
     InboundMessage,
@@ -26,6 +27,7 @@ from pion_agent.cli import kanban_cmd
 from pion_agent.config import Config, ResolvedModel, load_config, update_config
 from pion_agent.errors import UserFacingError
 from pion_agent.hooks import HookBus, PreSend
+from pion_agent.i18n import Lang, localize_error, resolve_language, t
 from pion_agent.identity import Identity, Role
 from pion_agent.llm import usage_reporter
 from pion_agent.media_models import (
@@ -42,24 +44,14 @@ from pion_agent.store import Store
 if TYPE_CHECKING:
     from pion_agent.tools.terminal import ProcessTable
 
-COMMANDS: tuple[Command, ...] = (
-    Command("start", "打个招呼"),
-    Command("reset", "开始新会话"),
-    Command("new", "开始新会话（同 /reset）"),
-    Command("stop", "停止当前回复"),
-    Command("compress", "压缩当前会话的上下文"),
-    Command("model", "查看或切换对话模型"),
-    Command("help", "查看帮助"),
+COMMANDS: tuple[Command, ...] = tuple(
+    Command(name, t("zh", f"chat.help_{name}"))
+    for name in ("start", "reset", "new", "stop", "compress", "model", "help")
 )
 _logger = logging.getLogger(__name__)
 _COMMAND_TIMEOUT = 30.0
 _MEDIA_NAMES = {"image": "图片", "file": "文件", "voice": "语音"}
 _MAX_TRANSCRIPT_CHARS = 8000
-_VOICE_UNCONFIGURED = (
-    "语音转写还没有配置，暂时只能处理文字。主人可以在主机运行 "
-    "pion-agent model use transcription local-whisper small 使用本地转写，"
-    "或配置一个转写服务，参见 docs/media.md。"
-)
 
 
 def _speech_text(markdown: str) -> str:
@@ -106,15 +98,15 @@ class CommandTable:
     def get(self, name):
         return self._entries.get(name) or self._private_builtins.get(name)
 
-    def all(self) -> list[Command]:
-        return [entry.command for entry in self._entries.values()]
+    def all(self, lang: Lang = "zh") -> list[Command]:
+        return [
+            Command(entry.command.name, t(lang, f"chat.help_{entry.command.name}"))
+            if entry.handler is None else entry.command
+            for entry in self._entries.values()
+        ]
 
     def _unregister(self, name):
         self._entries.pop(name, None)
-
-
-class _AttachmentTooLarge(Exception):
-    pass
 
 
 class _VoiceFailed(Exception):
@@ -220,6 +212,8 @@ class Gateway:
         self.channel_start_failures: dict[str, str] = {}
         self._model_lock = asyncio.Lock()
         self._channels = {channel.name: channel for channel in channels}
+        for channel in self._channels.values():
+            channel.language = self.language
         self._pending_prompts: dict[str, _PendingPrompt] = {}
         self._chats: dict[str, _Chat] = {}
         self._owner_dm_senders: dict[tuple[str, str], str] = {}
@@ -227,11 +221,17 @@ class Gateway:
         self._speech_tasks: set[asyncio.Task[None]] = set()
         self._stopping = False
 
+    @property
+    def language(self) -> Lang:
+        return resolve_language(self._config.language)
+
     def reconfigure(self, config: Config) -> None:
         self._config = config
+        for channel in self._channels.values():
+            channel.language = self.language
 
     async def _set_commands(self, channel: Channel) -> None:
-        menu = self._commands.all()
+        menu = self._commands.all(self.language)
         try:
             await channel.set_commands(menu)
         except Exception as error:
@@ -239,7 +239,10 @@ class Gateway:
                 raise
             _logger.warning("渠道 %s 拒绝完整命令菜单（%s），重试内置命令。",
                             channel.name, type(error).__name__)
-            await channel.set_commands(COMMANDS)
+            await channel.set_commands([
+                Command(command.name, t(self.language, f"chat.help_{command.name}"))
+                for command in COMMANDS
+            ])
 
     async def start(self, *, tolerate_channel_failures: bool = False) -> None:
         self._stopping = False
@@ -393,14 +396,14 @@ class Gateway:
             or prompt.message_id != interaction.message_id
             or not any(option.data == value for option in prompt.options)
         ):
-            text = "这条请求已失效"
+            text = t(self.language, "chat.expired")
         elif prompt.only_user is not None and prompt.only_user != interaction.sender.user_id:
-            text = "这不是问你的"
+            text = t(self.language, "chat.wrong_user")
         elif (
             prompt.owner_only
             and self.role_of(interaction.channel, interaction.sender.user_id) is not Role.OWNER
         ):
-            text = "只有主人可以操作"
+            text = t(self.language, "chat.owner_action")
         else:
             prompt.resolve(Answer("button", value))
             text = None
@@ -444,8 +447,7 @@ class Gateway:
             if code is not None:
                 await self.send_text(
                     message.channel, chat_id,
-                    f"这个群还没有获得批准。\n配对码：{code}\n请让这台主机的主人执行：\n"
-                    f"pion-agent pairing approve {message.channel} {code}\n配对码 1 小时内有效。",
+                    t(self.language, "chat.group_pair", channel=message.channel, code=code),
                 )
             return
         sender_role = self.role_of(message.channel, sender.user_id)
@@ -459,18 +461,17 @@ class Gateway:
             if code is not None:
                 await self.send_text(
                     message.channel, chat_id,
-                    f"你好！我还不认识你。\n配对码：{code}\n请让这台主机的主人执行：\n"
-                    f"pion-agent pairing approve {message.channel} {code}\n配对码 1 小时内有效。",
+                    t(self.language, "chat.dm_pair", channel=message.channel, code=code),
                 )
             return
         if message.attachments and role is Role.RESTRICTED and (
             any(attachment.kind != "voice" for attachment in message.attachments)
             or transcriber(self._config, self._secrets(), self._home) is None
         ):
-            await self.send_text(message.channel, chat_id, "受限用户目前只能发送文字。")
+            await self.send_text(message.channel, chat_id, t(self.language, "chat.restricted_text"))
             return
         if not message.attachments and message.kind != "text":
-            await self.send_text(message.channel, chat_id, "目前还不能处理图片、文件或语音，请发文字。")
+            await self.send_text(message.channel, chat_id, t(self.language, "chat.unsupported_media"))
             return
 
         key = conversation_key(message)
@@ -483,14 +484,14 @@ class Gateway:
         entry = self._commands.get(command)
         if command and entry is None:
             await self.send_text(
-                message.channel, chat_id, f"未知命令：/{command}。输入 /help 查看可用命令。",
+                message.channel, chat_id, t(self.language, "chat.unknown_command", command=command),
             )
             return
         if command == "new":
             command = "reset"
         if command == "kanban":
             if role is not Role.OWNER or message.chat_kind != "dm":
-                result = "看板只对主人开放"
+                result = t(self.language, "chat.owner_kanban")
             else:
                 parts = message.text.split(maxsplit=1)
                 _, result = await asyncio.to_thread(
@@ -500,7 +501,7 @@ class Gateway:
                 )
                 result = result.rstrip()
                 if len(result) > 3500:
-                    suffix = "\n输出已截断。"
+                    suffix = t(self.language, "chat.output_truncated")
                     result = result[:3500 - len(suffix)] + suffix
             await self.send_text(message.channel, chat_id, result)
             return
@@ -515,17 +516,17 @@ class Gateway:
         elif command == "start":
             await self.send_text(
                 message.channel, chat_id,
-                "你好，我是 pion-agent。直接发消息就可以开始。发 /help 查看可用命令。",
+                t(self.language, "chat.welcome"),
             )
         elif command == "help":
-            name = "主人" if role is Role.OWNER else "受限用户"
-            lines = [f"/{item.name} {item.description}" for item in self._commands.all()]
-            await self.send_text(message.channel, chat_id, "\n".join([*lines, f"你的身份：{name}"]))
+            name = t(self.language, "chat.owner") if role is Role.OWNER else t(self.language, "chat.restricted")
+            lines = [f"/{item.name} {item.description}" for item in self._commands.all(self.language)]
+            await self.send_text(message.channel, chat_id, "\n".join([*lines, t(self.language, "chat.role", name=name)]))
         elif command == "model":
             if is_group:
-                result = "只有主人可以在私聊里使用这个命令。"
+                result = t(self.language, "chat.owner_dm_command")
             elif role is not Role.OWNER:
-                result = "只有主人可以使用这个命令。"
+                result = t(self.language, "chat.owner_command")
             else:
                 args = message.text.split(maxsplit=1)
                 result = await self._model_command(args[1].strip() if len(args) == 2 else "")
@@ -544,7 +545,7 @@ class Gateway:
                         own_turn = chat is not None and chat.sender_id == sender.user_id
                         if sender_role is not Role.OWNER and (command != "stop" or not own_turn):
                             await self.send_text(
-                                message.channel, chat_id, "只有主人可以在群里使用这个命令。",
+                                message.channel, chat_id, t(self.language, "chat.owner_group_command"),
                             )
                             return
                         if command in {"stop", "reset"}:
@@ -558,7 +559,7 @@ class Gateway:
         from pion_agent.plugins.api import CommandContext
 
         if entry.owner_only and sender_role is not Role.OWNER:
-            await self.send_text(turn.channel, turn.chat_id, "只有主人可以使用这个命令。")
+            await self.send_text(turn.channel, turn.chat_id, t(self.language, "chat.owner_command"))
             return
         parts = text.split(maxsplit=1)
         args = parts[1].strip() if len(parts) == 2 else ""
@@ -583,15 +584,15 @@ class Gateway:
         if failure is not None:
             _logger.warning("插件 %s 的命令 %s 执行失败（%s）。",
                             entry.source, entry.command.name, failure)
-            reply = "命令执行失败"
+            reply = t(self.language, "chat.command_failed")
         if reply:
             await self.send_text(turn.channel, turn.chat_id, reply)
 
     async def _model_command(self, target: str) -> str:
         chat = self._config.chat
-        current = "未配置" if chat is None else f"{chat.provider}/{chat.model}"
+        current = t(self.language, "chat.model_unconfigured") if chat is None else f"{chat.provider}/{chat.model}"
         if target and self._reload is None:
-            return "这个入口不能切换模型"
+            return t(self.language, "chat.model_read_only")
 
         async with self._model_lock:
             try:
@@ -607,11 +608,11 @@ class Gateway:
                             f"{ref.provider}/{ref.model}",
                             {"provider": ref.provider, "model": ref.model},
                         )
-                options = "\n".join(("可选模型：", *(choices or ("（无）",))))
+                options = "\n".join((t(self.language, "chat.model_options"), *(choices or (t(self.language, "chat.no_models"),))))
                 if not target:
-                    return f"当前：{current}\n{options}"
+                    return t(self.language, "chat.model_current", current=current, options=options)
                 if target not in choices:
-                    return f"模型不存在：{target}\n{options}"
+                    return t(self.language, "chat.model_missing", target=target, options=options)
 
                 previous = config.raw.get("models", {}).get("chat")
                 update_config(self._home, "models.chat", choices[target])
@@ -623,11 +624,15 @@ class Gateway:
                             self._home, "models.chat", previous, expected=choices[target],
                         )
                     except UserFacingError as rollback_error:
-                        return f"切换模型失败：{error}\n无法恢复原配置：{rollback_error}"
-                    return f"切换模型失败：{error}"
+                        return t(
+                            self.language, "chat.model_rollback_failed",
+                            error=localize_error(self.language, error),
+                            rollback=localize_error(self.language, rollback_error),
+                        )
+                    return t(self.language, "chat.model_failed", error=localize_error(self.language, error))
             except UserFacingError as error:
-                return f"切换模型失败：{error}"
-        return f"已切换到 {target}。"
+                return t(self.language, "chat.model_failed", error=localize_error(self.language, error))
+        return t(self.language, "chat.model_changed", target=target)
 
     async def _route_turn(
         self, channel: Channel, ctx: TurnContext, text: str, command: str, *,
@@ -647,7 +652,7 @@ class Gateway:
         if command == "stop":
             interrupted = chat is not None and chat.interrupt()
             if not interrupted and not handled_prompt:
-                await self.send_text(ctx.channel, ctx.chat_id, "现在没有正在进行的回复。")
+                await self.send_text(ctx.channel, ctx.chat_id, t(self.language, "chat.no_active_reply"))
         elif command == "reset":
             if chat is not None:
                 chat.interrupt()
@@ -657,9 +662,9 @@ class Gateway:
                 ctx.chat_kind == "dm" or self._identity.group_approved(ctx.channel, ctx.chat_id)
             ):
                 await self._agent.reset_with_hooks(ctx)
-                await self.send_text(ctx.channel, ctx.chat_id, "已开始新会话。")
+                await self.send_text(ctx.channel, ctx.chat_id, t(self.language, "chat.reset"))
         elif command == "compress" and chat is not None:
-            await self.send_text(ctx.channel, ctx.chat_id, "当前有回复正在进行，稍后再试。")
+            await self.send_text(ctx.channel, ctx.chat_id, t(self.language, "chat.busy"))
         else:
             if ctx.chat_kind == "group":
                 text = f"[{ctx.sender_name}] {text}"
@@ -706,7 +711,7 @@ class Gateway:
                     _logger.error("处理对话消息时发生内部错误（%s）。", type(error).__name__)
                     try:
                         await self.send_text(
-                            ctx.channel, ctx.chat_id, "处理这条消息时出了内部错误，请再试一次。",
+                            ctx.channel, ctx.chat_id, t(self.language, "chat.internal_error"),
                         )
                     except Exception as error:  # noqa: BLE001 — 发送失败也不能中断队列。
                         _logger.error("无法发送对话内部错误提示（%s）。", type(error).__name__)
@@ -722,6 +727,7 @@ class Gateway:
         cancel: asyncio.Event,
     ) -> tuple[str, tuple[Path, ...]] | None:
         config = self._config
+        lang = resolve_language(config.language)
         limit = config.media_max_inbound_bytes
         inbox = (self._home.inbox_dir / date.today().isoformat()).absolute()
         saved: list[Path] = []
@@ -735,7 +741,7 @@ class Gateway:
             transcription = transcriber(config, self._secrets(), self._home)
             if transcription is None:
                 # 不把音频交给 Agent 现场装工具转写。
-                await self.send_text(channel.name, chat_id, _VOICE_UNCONFIGURED)
+                await self.send_text(channel.name, chat_id, t(lang, "chat.voice_unconfigured"))
                 return None
 
         complete = False
@@ -745,7 +751,7 @@ class Gateway:
                 if cancel.is_set():
                     return None
                 if attachment.size is not None and attachment.size > limit:
-                    raise _AttachmentTooLarge
+                    raise AttachmentTooLarge
                 name = "".join(
                     char for char in attachment.name if char.isalnum() or char in ".-_"
                 )[:100] or "附件"
@@ -758,7 +764,7 @@ class Gateway:
                 await channel.download(attachment, path, max_bytes=limit)
                 path.chmod(0o600)
                 if path.stat().st_size > limit:
-                    raise _AttachmentTooLarge
+                    raise AttachmentTooLarge
                 if attachment.kind == "image" and info and info.vision:
                     images.append(path)
                 else:
@@ -776,7 +782,7 @@ class Gateway:
                         )
                     except MediaError as error:
                         _logger.warning("无法转写入站语音：%s", error)
-                        raise _VoiceFailed(f"语音转文字失败：{error}") from None
+                        raise _VoiceFailed(t(lang, "chat.voice_failed", error=localize_error(lang, error))) from None
                     else:
                         if transcript is None or cancel.is_set():
                             return None
@@ -791,13 +797,13 @@ class Gateway:
             if isinstance(error, _VoiceFailed):
                 reason = str(error)
             elif (
-                isinstance(error, _AttachmentTooLarge)
+                isinstance(error, AttachmentTooLarge)
                 or getattr(error, "code", None) == "DOWNLOAD_TOO_LARGE"
                 or "太大" in str(error)
             ):
-                reason = f"文件太大（上限 {limit / (1024 * 1024):g} MB）"
+                reason = t(lang, "chat.attachment_too_large", limit=limit / (1024 * 1024))
             else:
-                reason = "附件下载或保存失败，请重新发送。"
+                reason = t(lang, "chat.attachment_failed")
         finally:
             if not complete:
                 for path in saved:
@@ -827,12 +833,12 @@ class Gateway:
         sink = _StreamSink(stream, channel, ctx.chat_id, hooks if filter_reply else None)
         try:
             if cancel.is_set():
-                await stream.finish(note="（已中断）")
+                await stream.finish(note=t(self.language, "chat.interrupted"))
                 return
             options = {"images": images} if images else {}
             result = await self._agent.run_turn(ctx, text, sink, cancel, **options)
         except Exception:
-            await stream.finish(note="出错了：无法完成对话")
+            await stream.finish(note=t(self.language, "chat.turn_failed"))
             raise
         if speech is None or result.status != "ok" or cancel.is_set() or self._stopping:
             return

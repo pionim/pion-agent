@@ -113,14 +113,14 @@ class _TelegramStream(EditStream):
     def __init__(
         self, client: TelegramClient, chat_id: str,
         write_slot: Callable[[str], AbstractAsyncContextManager[None]],
-        clock: Callable[[], float],
+        clock: Callable[[], float], lang: Lang,
     ):
         self._client = client
         self._chat_id = chat_id
         self._write_slot = write_slot
         self._plain: dict[str, str] = {}
         super().__init__(self._send_plain, self._edit_plain, max_chars=4000,
-                         interval=1.5, clock=clock)
+                         interval=1.5, clock=clock, lang=lang)
 
     async def _send_plain(self, text: str) -> str:
         async with self._write_slot(self._chat_id):
@@ -181,7 +181,7 @@ class TelegramChannel(Channel):
             if not self._secret:
                 raise UserFacingError(_MISSING_WEBHOOK_SECRET)
             if not self._config.webhook_url:
-                raise UserFacingError("Telegram Webhook 模式需要配置公开地址")
+                raise UserFacingError(t(self.language, 'telegram.webhook_url'))
         try:
             bot = await self._client.get_me()
             self._bot_id, self._username = bot["id"], bot["username"]
@@ -225,9 +225,9 @@ class TelegramChannel(Channel):
         except TelegramError as error:
             _raise_if_fatal(error)
             raise
-        warning = privacy_warning(bot)
+        warning = privacy_warning(bot, lang=self.language)
         self.check_warnings = (warning,) if warning else ()
-        return f"已连接 @{bot['username']}"
+        return t(self.language, 'telegram.connected', username=bot['username'])
 
     def _load_state(self) -> None:
         try:
@@ -270,7 +270,7 @@ class TelegramChannel(Channel):
             try:
                 updates = await self._client.get_updates(offset)
             except TelegramError as error:
-                self._receive_error = "Telegram 收取消息失败。"
+                self._receive_error = t(self.language, 'telegram.receive_failed')
                 _raise_if_fatal(error)
                 await self._sleep(max(delay, error.retry_after or 0))
                 delay = min(delay * 2, 30)
@@ -397,7 +397,7 @@ class TelegramChannel(Channel):
                     await self._client.send_message(chat_id, part)
 
     async def start_stream(self, chat_id: str) -> EditStream:
-        return _TelegramStream(self._client, chat_id, self._write_slot, self._clock)
+        return _TelegramStream(self._client, chat_id, self._write_slot, self._clock, self.language)
 
     async def send_typing(self, chat_id: str) -> None:
         async with self._write_slot(chat_id):
@@ -449,7 +449,7 @@ class TelegramChannel(Channel):
 
     async def send_voice(self, chat_id: str, path: Path, caption: str | None = None) -> None:
         if path.stat().st_size > 50 * 1024 * 1024:
-            note = "语音文件超过 Telegram 的 50 MiB 上传上限，无法发送。"
+            note = t(self.language, 'telegram.voice_limit')
             await self.send_text(chat_id, f"{caption}\n{note}" if caption else note)
             return
         async with self._write_slot(chat_id):

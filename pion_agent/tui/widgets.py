@@ -8,6 +8,8 @@ from textual.content import Content
 from textual.message import Message
 from textual.widgets import Markdown, Static, TextArea
 
+from pion_agent.i18n import Lang, t
+
 _ESCAPE = re.compile(
     r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)"
     r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|$)"
@@ -58,9 +60,9 @@ class ChatInput(TextArea):
             super().__init__()
             self.text = text
 
-    def __init__(self):
+    def __init__(self, lang: Lang = "zh"):
         super().__init__(
-            id="input", compact=True, disabled=True, placeholder="输入消息，/ 开头是命令",
+            id="input", compact=True, disabled=True, placeholder=t(lang, 'tui.widgets.input'),
         )
         self._sent_history: list[str] = []
         self._history_index: int | None = None

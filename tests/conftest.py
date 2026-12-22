@@ -28,6 +28,13 @@ def network_fence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket.socket, "connect", fenced_connect)
 
 
+@pytest.fixture(autouse=True)
+def default_test_ui_language(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Pin the UI language for tests that assert the existing Chinese copy.
+    # Language-selection tests set or remove this override explicitly.
+    monkeypatch.setenv("PION_AGENT_LANG", "zh")
+
+
 @pytest.fixture
 def home(tmp_path: Path) -> Home:
     home = resolve_home(env={"PION_AGENT_HOME": str(tmp_path / "home")})

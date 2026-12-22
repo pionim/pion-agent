@@ -63,6 +63,7 @@ from pion_agent.channels.pion.client import BotClient
 from pion_agent.channels.registry import register_channel
 from pion_agent.config import Config
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import resolve_language
 from pion_agent.paths import Home
 
 
@@ -76,7 +77,9 @@ def factory(home: Home, config: Config, secrets: dict[str, str]) -> PionChannel 
         if not secrets.get(name):
             raise UserFacingError(f"Pion IM渠道已启用，但 .env 里缺少 {name}，请运行 pion-agent setup")
     client = BotClient(secrets["PION_API_ROOT"], secrets["PION_BOT_TOKEN"])
-    return PionChannel(home, config.pion, client, webhook_secret=webhook_secret)
+    channel = PionChannel(home, config.pion, client, webhook_secret=webhook_secret)
+    channel.language = resolve_language(config.language)
+    return channel
 
 
 register_channel("pion", factory)

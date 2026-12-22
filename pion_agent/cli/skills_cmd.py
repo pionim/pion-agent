@@ -11,10 +11,12 @@ from pion_agent.config import (
     _read_config,
     load_config,
     load_secrets,
+    profile_language,
     update_config,
 )
 from pion_agent.errors import UserFacingError
 from pion_agent.gitio import redact_url
+from pion_agent.i18n import Lang, localize_error, t
 from pion_agent.identity import Role
 from pion_agent.paths import Home
 from pion_agent.skillhub import (
@@ -39,48 +41,49 @@ from pion_agent.tools.registry import (
 )
 
 
-def register(commands) -> None:
+def register(commands, *, lang: Lang = "zh") -> None:
     from pion_agent.cli import skill_grants
 
-    parser = commands.add_parser("skills", help="搜索和管理技能")
-    subcommands = parser.add_subparsers(dest="skills_command", title="子命令", required=True)
-    subcommands.add_parser("list", help="列出技能与缺失条件")
+    parser = commands.add_parser("skills", help=t(lang, "cli.skills"))
+    subcommands = parser.add_subparsers(dest="skills_command", title=t(lang, 'skills.subcommands'), required=True)
+    subcommands.add_parser("list", help=t(lang, 'skills.list'))
 
 
-    lookup = subcommands.add_parser("search", help="搜索已配置的技能源")
-    lookup.add_argument("keywords", nargs="+", metavar="关键词")
-    lookup.add_argument("--refresh", action="store_true", help="刷新技能源缓存")
+    lookup = subcommands.add_parser("search", help=t(lang, 'skills.search'))
+    lookup.add_argument("keywords", nargs="+", metavar=t(lang, 'skills.keywords'))
+    lookup.add_argument("--refresh", action="store_true", help=t(lang, 'skills.refresh'))
 
-    install = subcommands.add_parser("install", help="安装技能源中的技能")
-    _target_arguments(install)
-    install.add_argument("--yes", action="store_true", help="无需交互确认")
+    install = subcommands.add_parser("install", help=t(lang, 'skills.install'))
+    _target_arguments(install, lang)
+    install.add_argument("--yes", action="store_true", help=t(lang, 'skills.yes'))
 
-    update = subcommands.add_parser("update", help="检查并更新已安装的技能")
-    update.add_argument("names", nargs="*", metavar="技能名")
-    update.add_argument("--check", action="store_true", help="仅检查更新")
-    update.add_argument("--force", action="store_true", help="允许覆盖本地改动")
-    update.add_argument("--yes", action="store_true", help="无需交互确认")
+    update = subcommands.add_parser("update", help=t(lang, 'skills.update'))
+    update.add_argument("names", nargs="*", metavar=t(lang, 'skills.name'))
+    update.add_argument("--check", action="store_true", help=t(lang, 'skills.check'))
+    update.add_argument("--force", action="store_true", help=t(lang, 'skills.force'))
+    update.add_argument("--yes", action="store_true", help=t(lang, 'skills.yes'))
 
-    delete = subcommands.add_parser("remove", help="将技能移入回收目录")
-    delete.add_argument("name", metavar="技能名")
-    delete.add_argument("--yes", action="store_true", help="无需交互确认")
+    delete = subcommands.add_parser("remove", help=t(lang, 'skills.remove'))
+    delete.add_argument("name", metavar=t(lang, 'skills.name'))
+    delete.add_argument("--yes", action="store_true", help=t(lang, 'skills.yes'))
 
-    sources = subcommands.add_parser("sources", help="管理技能源")
-    actions = sources.add_subparsers(dest="sources_action", title="操作", required=True)
-    actions.add_parser("list", help="列出技能源")
-    _target_arguments(actions.add_parser("add", help="添加技能源"))
-    actions.add_parser("remove", help="移除技能源").add_argument("name", metavar="名字")
-    skill_grants.register(subcommands)
+    sources = subcommands.add_parser("sources", help=t(lang, 'skills.sources'))
+    actions = sources.add_subparsers(dest="sources_action", title=t(lang, 'skills.actions'), required=True)
+    actions.add_parser("list", help=t(lang, 'skills.list_sources'))
+    _target_arguments(actions.add_parser("add", help=t(lang, 'skills.add_source')), lang)
+    actions.add_parser("remove", help=t(lang, 'skills.remove_source')).add_argument("name", metavar=t(lang, 'skills.source_name'))
+    skill_grants.register(subcommands, lang=lang)
 
 
-def _target_arguments(parser) -> None:
-    parser.add_argument("target", metavar="目标")
-    parser.add_argument("--path", metavar="子路径")
-    parser.add_argument("--ref", metavar="引用")
-    parser.add_argument("--name", metavar="名字")
+def _target_arguments(parser, lang: Lang) -> None:
+    parser.add_argument("target", metavar=t(lang, 'skills.target'))
+    parser.add_argument("--path", metavar=t(lang, 'skills.path'))
+    parser.add_argument("--ref", metavar=t(lang, 'skills.ref'))
+    parser.add_argument("--name", metavar=t(lang, 'skills.source_name'))
 
 
 def run(args, home: Home) -> int:
+    lang = profile_language(home)
     action = args.skills_command
     if action == "grant":
         from pion_agent.cli import skill_grants
@@ -95,15 +98,15 @@ def run(args, home: Home) -> int:
     if action == "update":
         return _update(args, home)
     if action == "remove":
-        if _confirm(f"删除技能 {redact_url(args.name)}？", args.yes):
-            print(f"已移入回收目录：{remove(home, args.name)}")
+        if _confirm(t(lang, 'skills.confirm_remove', skill=redact_url(args.name)), args.yes, lang):
+            print(t(lang, 'skills.removed', path=remove(home, args.name)))
         return 0
 
     source = _install_source(args, home)
     plan = plan_install(home, source, name=args.name)
-    _show_plan(plan)
-    if _confirm("安装这个技能？", args.yes):
-        print(f"已安装技能 {apply_install(home, plan).name}")
+    _show_plan(plan, lang)
+    if _confirm(t(lang, 'skills.confirm_install'), args.yes, lang):
+        print(t(lang, 'skills.installed', skill=apply_install(home, plan).name))
     return 0
 
 
@@ -122,6 +125,7 @@ def offline_owner_toolsets(
 
 
 def _list(home: Home) -> int:
+    lang = profile_language(home)
     config, secrets, registry = load_config(home), load_secrets(home), build_registry()
     available, allowed = offline_owner_toolsets(home, config, secrets, registry)
     registered = set(registry.toolsets()) | configured_mcp_toolsets(config)
@@ -131,55 +135,56 @@ def _list(home: Home) -> int:
     skills, broken = library.scan()
     records = Records(home.skills_dir)._read()
     if not skills and not broken:
-        print(f"还没有技能。把技能目录放进 {home.skills_dir} 即可。")
+        print(t(lang, 'skills.empty', path=home.skills_dir))
     for skill in skills:
         description = " ".join(skill.description.splitlines())
         print(redact_url(f"{skill.name}  {description}"))
         if skill.directory.name != skill.name:
             path = skill.directory.relative_to(library.root)
-            print(redact_url(f"  警告：{path} 的目录名与 name 不一致，按 {skill.name} 加载。"))
+            print(redact_url(t(lang, 'skills.name_mismatch', path=path, name=skill.name)))
         if record := records.get(skill.name):
-            print(f"  来源：{redact_url(record.url)} @ {record.commit[:7]}")
+            print(t(lang, 'skills.source', url=redact_url(record.url), commit=record.commit[:7]))
         if skill.missing:
-            print(redact_url(f"  缺少：{'、'.join(skill.missing)}"))
+            print(redact_url(t(lang, 'skills.missing', requirements=("、" if lang == "zh" else ", ").join(skill.missing))))
         for item in skill.missing:
             prefix, _, name = item.partition(": ")
             if prefix != "toolset":
                 continue
             label = " ".join(name.splitlines())
             if name in allowed:
-                print(f"  {label} 当前不可用，请用 pion-agent doctor 检查工具配置。")
+                print(t(lang, 'skills.tool_unavailable', tool=label))
             elif name in registered:
-                print(f"  {label} 未对主人启用，请运行 pion-agent toolsets enable {shlex.quote(name)}。")
+                print(t(lang, 'skills.tool_disabled', tool=label, name=shlex.quote(name)))
             elif name.startswith("mcp:"):
                 server = name.removeprefix("mcp:")
                 if server in config.mcp_servers:
-                    print(f"  {label} 的服务器已停用，请运行 pion-agent mcp enable {server}。")
+                    print(t(lang, 'skills.mcp_disabled', tool=label, server=server))
                 else:
-                    print(redact_url(f"  {label} 不存在，请用 pion-agent mcp add 配置服务器。"))
+                    print(redact_url(t(lang, 'skills.mcp_missing', tool=label)))
             else:
-                print(redact_url(f"  {label} 不存在，请检查提供该工具集的插件是否已安装并启用。"))
+                print(redact_url(t(lang, 'skills.plugin_missing', tool=label)))
     if any(item.startswith("mcp:") for item in available):
-        print("已配置并获准使用的 MCP 工具集需要网关连接后才可用。")
+        print(t(lang, 'skills.gateway_required'))
     if broken:
-        print("无法加载")
+        print(t(lang, 'skills.load_failed'))
         for item in broken:
             print(f"  {item.directory.relative_to(library.root)}：{item.reason}")
     return 0
 
 
-def _confirm(question: str, yes: bool) -> bool:
+def _confirm(question: str, yes: bool, lang: Lang) -> bool:
     if yes:
         return True
     if not sys.stdin.isatty():
-        raise UserFacingError("非交互终端无法确认，请明确使用 --yes")
+        raise UserFacingError(t(lang, 'skills.require_yes'))
     try:
-        return prompts.confirm(question, False, read=input)
+        return prompts.confirm(question, False, read=input, lang=lang)
     except EOFError:
         return False
 
 
 def _install_source(args, home: Home):
+    lang = profile_language(home)
     # 带凭据的配置源通过名字引用，搜索结果无需把凭据写入命令。
     if args.target.startswith("source:"):
         name = args.target.removeprefix("source:")
@@ -190,7 +195,7 @@ def _install_source(args, home: Home):
                     source, path=source.path if args.path is None else parsed.path,
                     ref=source.ref if args.ref is None else parsed.ref,
                 )
-        raise UserFacingError(f"找不到技能源 {redact_url(name)}")
+        raise UserFacingError(t(lang, 'skills.source_missing', name=redact_url(name)))
     return parse_target(args.target, path=args.path, ref=args.ref)
 
 
@@ -214,20 +219,21 @@ def _search(args, home: Home) -> int:
     return int(bool(errors) and not found)
 
 
-def _show_plan(plan: Plan) -> None:
+def _show_plan(plan: Plan, lang: Lang) -> None:
     source = plan.checkout.source
-    print(f"技能：{plan.name}")
-    print(f"来源：{redact_url(source.url)}")
-    print(f"提交：{plan.checkout.commit}")
-    print(f"文件：{len(plan.audit.files)} 个，共 {plan.audit.total_bytes} 字节")
+    print(t(lang, 'skills.plan_skill', name=plan.name))
+    print(t(lang, 'skills.plan_source', url=redact_url(source.url)))
+    print(t(lang, 'skills.plan_commit', commit=plan.checkout.commit))
+    print(t(lang, 'skills.plan_files', count=len(plan.audit.files), bytes=plan.audit.total_bytes))
     if plan.changes:
-        print(f"文件变化：{redact_url('、'.join(plan.changes))}")
-    print(f"脚本：{redact_url('、'.join(plan.audit.scripts)) or '无'}")
+        print(t(lang, 'skills.plan_changes', files=redact_url('、'.join(plan.changes))))
+    print(t(lang, 'skills.plan_scripts', scripts=redact_url('、'.join(plan.audit.scripts)) or t(lang, 'skills.none')))
     for warning in plan.audit.warnings:
-        print(f"提示：{redact_url(warning)}")
+        print(t(lang, 'skills.plan_warning', warning=redact_url(localize_error(lang, warning))))
 
 
 def _update(args, home: Home) -> int:
+    lang = profile_language(home)
     names = args.names or sorted(Records(home.skills_dir)._read())
     status = 0
     for name in dict.fromkeys(names):
@@ -238,16 +244,17 @@ def _update(args, home: Home) -> int:
             if args.check:
                 print(plan.name)
                 continue
-            _show_plan(plan)
-            if _confirm(f"更新技能 {plan.name}？", args.yes):
-                print(f"已更新技能 {apply_update(home, plan).name}")
+            _show_plan(plan, lang)
+            if _confirm(t(lang, 'skills.confirm_update', skill=plan.name), args.yes, lang):
+                print(t(lang, 'skills.updated', skill=apply_update(home, plan).name))
         except UserFacingError as error:
-            print(redact_url(f"{name}：{error}"), file=sys.stderr)
+            print(redact_url(f"{name}: {localize_error(lang, error)}" if lang == "en" else f"{name}：{error}"), file=sys.stderr)
             status = 1
     return status
 
 
 def _sources(args, home: Home) -> int:
+    lang = profile_language(home)
     raw = _read_config(home)
     sources = {source.name: source for source in load_config(home).skill_sources}
     if args.sources_action == "list":
@@ -263,15 +270,15 @@ def _sources(args, home: Home) -> int:
         source = parse_target(args.target, path=args.path, ref=args.ref)
         name = args.name if args.name is not None else source.name
         if not name.strip() or len(name.splitlines()) != 1:
-            raise UserFacingError("技能源名字不能为空或含换行")
+            raise UserFacingError(t(lang, 'skills.invalid_source_name'))
         if name in sources:
-            raise UserFacingError(f"技能源 {redact_url(name)} 已存在")
+            raise UserFacingError(t(lang, 'skills.duplicate_source', name=redact_url(name)))
         if redact_url(source.url) != source.url:
-            raise UserFacingError("请使用不含用户名或口令的配置源地址")
+            raise UserFacingError(t(lang, 'skills.source_credentials'))
         sources[name] = replace(source, name=name)
     else:
         if args.name not in sources:
-            raise UserFacingError(f"找不到技能源 {redact_url(args.name)}")
+            raise UserFacingError(t(lang, 'skills.source_missing', name=redact_url(args.name)))
         del sources[args.name]
     entries = [
         {"name": source.name, "repo": source.url, "path": source.path, "ref": source.ref}

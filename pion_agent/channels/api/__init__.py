@@ -33,16 +33,19 @@ from pion_agent.apikeys import ApiKeyStore
 from pion_agent.channels.api.channel import ApiChannel
 from pion_agent.channels.registry import register_channel
 from pion_agent.config import Config
+from pion_agent.i18n import resolve_language
 from pion_agent.paths import Home
 
 
 def factory(home: Home, config: Config, secrets: dict[str, str]) -> ApiChannel | None:
     if not config.api.enabled:
         return None
-    return ApiChannel(
+    channel = ApiChannel(
         config.api, ApiKeyStore(home.api_keys_file),
         max_image_bytes=config.media_max_inbound_bytes,
     )
+    channel.language = resolve_language(config.language)
+    return channel
 
 
 register_channel("api", factory)

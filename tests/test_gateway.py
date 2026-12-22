@@ -19,7 +19,7 @@ async def running(home):
 
     from pion_agent.gateway import Gateway
 
-    config = Config({}, None, None)
+    config = Config({}, None, None, language="zh")
     identity = Identity(home.pairing_dir, {"fake": ["allowed"]}, clock=lambda: 1000)
     store = Store(home.state_db)
     channel = FakeChannel()
@@ -445,3 +445,18 @@ async def test_compress_command_while_busy(running):
     await ch.inject("/stop")
     await idle(gateway)
     assert len(server.requests) == 1
+
+
+async def test_chat_commands_follow_reloaded_language(running, monkeypatch):
+    gateway, ch, identity, *_ = running
+    approve(identity, owner=True)
+    monkeypatch.setenv("PION_AGENT_LANG", "zh")
+    gateway.reconfigure(replace(gateway._config, language="en"))
+    await ch.inject("/help")
+    await ch.inject("/reset")
+    assert "/reset Start a new conversation" in ch.sent[-2][1]
+    assert "Your role: owner" in ch.sent[-2][1]
+    assert ch.sent[-1] == ("c1", "Started a new conversation.")
+    gateway.reconfigure(replace(gateway._config, language="zh"))
+    await ch.inject("/reset")
+    assert ch.sent[-1] == ("c1", "已开始新会话。")

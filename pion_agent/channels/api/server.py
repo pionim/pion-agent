@@ -11,6 +11,7 @@ from aiohttp import web
 
 from pion_agent.apikeys import ApiKey, ApiKeyStore
 from pion_agent.config import ApiChannelConfig
+from pion_agent.i18n import localize_error
 
 if TYPE_CHECKING:
     from pion_agent.channels.api.channel import ApiChannel, _Turn
@@ -177,11 +178,14 @@ def create_app(
         scheme, _, secret = request.headers.get("Authorization", "").partition(" ")
         return keys.verify(secret.strip()) if scheme.lower() == "bearer" else None
 
+    def client_error(status: int, message: str | BaseException, code: str) -> web.Response:
+        return _error(status, localize_error(channel.language, message), code)
+
     def unauthorized():
-        return _error(401, "需要有效的访问密钥。", "invalid_api_key")
+        return client_error(401, "需要有效的访问密钥。", "invalid_api_key")
 
     def overloaded():
-        return _error(429, "排队请求已达上限，请稍后再试。", "rate_limit_exceeded")
+        return client_error(429, "排队请求已达上限，请稍后再试。", "rate_limit_exceeded")
 
     async def models(request: web.Request) -> web.Response:
         if authenticate(request) is None:
@@ -201,13 +205,13 @@ def create_app(
                 json.loads(raw), request.headers.get(_SESSION_HEADER), max_image_bytes,
             )
         except web.HTTPRequestEntityTooLarge:
-            return _error(400, "请求体超过大小上限。", "invalid_request")
+            return client_error(400, "请求体超过大小上限。", "invalid_request")
         except _BadRequest as error:
-            return _error(400, str(error), "invalid_request")
+            return client_error(400, error, "invalid_request")
         except UnicodeEncodeError:
-            return _error(400, "messages 包含无效的 Unicode 文字。", "invalid_request")
+            return client_error(400, "messages 包含无效的 Unicode 文字。", "invalid_request")
         except (ValueError, RecursionError):
-            return _error(400, "请求体必须是有效的 JSON。", "invalid_request")
+            return client_error(400, "请求体必须是有效的 JSON。", "invalid_request")
         turn = channel.submit(key, session, text, pictures, streaming=streaming)
         if turn is None:
             return overloaded()

@@ -41,6 +41,7 @@ from pion_agent.config import (
     load_config,
     load_secrets,
     plugin_secret_names,
+    profile_language,
     redaction_values,
     resolve_chat_models,
     resolve_model,
@@ -52,6 +53,7 @@ from pion_agent.cron.scheduler import Scheduler
 from pion_agent.errors import UserFacingError
 from pion_agent.gateway import CommandTable, Gateway
 from pion_agent.hooks import HookBus
+from pion_agent.i18n import Lang, localize_error, resolve_language, t
 from pion_agent.identity import Identity
 from pion_agent.llm import ChatModel
 from pion_agent.lock import gateway_pid
@@ -213,7 +215,7 @@ class Runtime:
 
     def build_gateway(self, channels: Sequence[Channel]) -> Gateway:
         if self.agent is None:
-            raise UserFacingError("还没有配置对话模型，请运行 pion-agent setup")
+            raise UserFacingError(t(resolve_language(self.config.language), "cli.no_model"))
         gateway = Gateway(
             self.home, self.config, self.store, self.identity, self.agent, channels,
             processes=self.processes, reload=self.reload,
@@ -321,15 +323,16 @@ class _ParserExit(Exception):
 
 
 class _Parser(argparse.ArgumentParser):
-    def __init__(self, *args, out: TextIO | None = None, **kwargs):
+    def __init__(self, *args, out: TextIO | None = None, lang: Lang = "zh", **kwargs):
         super().__init__(*args, add_help=False, **kwargs)
         self._out = out
-        self._positionals.title = "位置参数"
-        self._optionals.title = "选项"
-        self.add_argument("-h", "--help", action="help", help="显示帮助并退出")
+        self.lang = lang
+        self._positionals.title = t(self.lang, "cli.positionals")
+        self._optionals.title = t(self.lang, "cli.options")
+        self.add_argument("-h", "--help", action="help", help=t(self.lang, "cli.help"))
 
     def add_subparsers(self, **kwargs):
-        return super().add_subparsers(parser_class=partial(type(self), out=self._out), **kwargs)
+        return super().add_subparsers(parser_class=partial(type(self), out=self._out, lang=self.lang), **kwargs)
 
     def _print_message(self, message, file=None):
         super()._print_message(message, self._out if self._out is not None else file)
@@ -341,33 +344,39 @@ class _Parser(argparse.ArgumentParser):
         raise _ParserExit(status)
 
     def format_usage(self):
-        return "用法：" + super().format_usage().removeprefix("usage: ")
+        usage = super().format_usage()
+        return "用法：" + usage.removeprefix("usage: ") if self.lang == "zh" else usage
 
     def format_help(self):
-        return "用法：" + super().format_help().removeprefix("usage: ")
+        help_text = super().format_help()
+        return "用法：" + help_text.removeprefix("usage: ") if self.lang == "zh" else help_text
 
     def error(self, message):
         if self.prog.split()[1:2] == ["kanban"]:
-            self.exit(1, kanban_cmd.ARGUMENT_ERROR + "\n")
+            self.exit(1, t(self.lang, "kanban.arguments") + "\n")
         self.print_usage(sys.stderr)
-        self.exit(2, "命令或参数有误，请用 --help 查看用法。\n")
+        self.exit(2, t(self.lang, "cli.invalid_arguments"))
 
 
-def build_parser(*, out: TextIO | None = None) -> argparse.ArgumentParser:
-    parser = _Parser(prog="pion-agent", description="pion-agent 命令行", out=out)
-    parser.add_argument("--profile", metavar="名字", help="选择独立的主目录")
-    commands = parser.add_subparsers(dest="command", title="子命令")
-    for module in (chat_cmd, pairing_cmd, owner_cmd, model_cmd, setup_cmd, run_cmd,
-                   doctor_cmd, skills_cmd, toolsets_cmd, apikeys_cmd, cron_cmd, plugins_cmd,
-                   mcp_cmd, profile_cmd, service_cmd):
-        module.register(commands)
-    kanban_cmd.register(commands)
-    update_cmd.register(commands)
+def build_parser(*, out: TextIO | None = None, lang: Lang = "zh") -> argparse.ArgumentParser:
+    parser = _Parser(prog="pion-agent", description=t(lang, "cli.description"), out=out, lang=lang)
+    parser.add_argument("--profile", metavar=t(lang, "cli.profile_name"), help=t(lang, "cli.profile_help"))
+    commands = parser.add_subparsers(dest="command", title=t(lang, "cli.subcommands"))
+    for module in (
+        chat_cmd, pairing_cmd, owner_cmd, model_cmd, setup_cmd, run_cmd, doctor_cmd,
+        skills_cmd, toolsets_cmd, apikeys_cmd, cron_cmd, plugins_cmd, mcp_cmd,
+        profile_cmd, service_cmd,
+    ):
+        module.register(commands, lang=lang)
+    kanban_cmd.register(commands, lang=lang)
+    update_cmd.register(commands, lang=lang)
     kanban_worker_cmd.register(commands)
     return parser
 
 
-def _run(args, home: Home) -> int:
+def _run(args, home: Home, lang: Lang | None = None) -> int:
+    if lang is None:
+        lang = profile_language(home)
     if args.command == "kanban-worker":
         return kanban_worker_cmd.run(args, home)
     if args.command == "kanban":
@@ -386,12 +395,12 @@ def _run(args, home: Home) -> int:
             try:
                 reloaded = asyncio.run(notify_reload(home))
             except UserFacingError as error:
-                print(error)
+                print(localize_error(lang, error))
                 reloaded = False
             if reloaded:
-                print("已通知运行中的网关")
+                print(t(lang, "cli.gateway_notified"))
             elif gateway_pid(home.lock_file) is not None:
-                print("改动尚未生效，请重启网关")
+                print(t(lang, "cli.gateway_restart_required"))
         return code
     if args.command == "doctor":
         return asyncio.run(doctor_cmd.run(home, check_update=args.check_update))
@@ -417,7 +426,7 @@ def _run(args, home: Home) -> int:
         )
         and asyncio.run(notify_reload(home))
     ):
-        print("已通知运行中的网关")
+        print(t(lang, "cli.gateway_notified"))
     return code
 
 
@@ -436,18 +445,27 @@ def _run_admin_command(args, home: Home, out: TextIO) -> int:
         return cron_cmd.run(args, home, config, identity, out=out)
     if args.command == "pairing":
         return pairing_cmd.run(args, identity, out=out, config=config)
-    return owner_cmd.run(args, identity, out=out)
+    return owner_cmd.run(args, identity, out=out, lang=resolve_language(config.language))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
+    profile_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    profile_parser.add_argument("--profile")
+    lang = resolve_language()
+    # Read the selected profile before formatting help, even when runtime startup fails.
+    try:
+        options, _ = profile_parser.parse_known_args(argv)
+        lang = profile_language(resolve_home(options.profile))
+    except (UserFacingError, argparse.ArgumentError):
+        pass
+    parser = build_parser(lang=lang)
     try:
         args, extras = parser.parse_known_args(argv)
         if extras:
             if args.command == "kanban":
-                print(kanban_cmd.ARGUMENT_ERROR, file=sys.stderr)
+                print(t(lang, "kanban.arguments"), file=sys.stderr)
                 return 1
-            parser.error("存在无法识别的参数")
+            parser.error("unknown arguments")
     except SystemExit as error:
         return error.code
     if args.command is None:
@@ -455,10 +473,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     try:
         if args.command == "profile":
-            return profile_cmd.run(args)
-        return _run(args, resolve_home(args.profile))
+            return profile_cmd.run(args, lang=lang)
+        return _run(args, resolve_home(args.profile), lang)
     except UserFacingError as error:
-        print(" ".join(str(error).splitlines()), file=sys.stderr)
+        print(" ".join(localize_error(lang, error).splitlines()), file=sys.stderr)
         return 1
 
 

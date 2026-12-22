@@ -594,6 +594,8 @@ def run_tty(e: Env, *, redirect_stdout: bool = False, **extra: str) -> tuple[int
     ({"LANG": "zh_CN.UTF-8"}, "zh"),
     ({"LANG": "en_US.UTF-8"}, "en"),
     ({"LANG": "C"}, "en"),
+    ({"LANG": "C", "PION_AGENT_LANG": "zh"}, "zh"),
+    ({"LANG": "zh_CN.UTF-8", "PION_AGENT_LANG": "en"}, "en"),
     ({}, "en"),
     ({"LANG": "zh_CN.UTF-8", "LC_ALL": "en_US"}, "en"),
     ({"LANG": "ZH_CN.UTF-8", "LC_ALL": ""}, "zh"),

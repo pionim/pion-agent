@@ -578,7 +578,7 @@ async def test_setup_language_picker_uses_preselected_language(home, monkeypatch
     monkeypatch.setattr("builtins.input", end_input)
     runtime = build_runtime(home)
     try:
-        with pytest.raises(UserFacingError, match="Setup finished"):
+        with pytest.raises(UserFacingError, match="设置已结束"):
             await setup_cmd.run(runtime)
     finally:
         runtime.store.close()

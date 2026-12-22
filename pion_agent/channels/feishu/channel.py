@@ -31,6 +31,7 @@ from pion_agent.channels.feishu.source import (
 )
 from pion_agent.config import FeishuChannelConfig
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import localize_error, t
 
 
 def _object(value: object) -> dict:
@@ -57,7 +58,8 @@ class FeishuChannel(Channel):
         self._answers: dict[str, asyncio.Future[dict]] = {}
 
     def health(self) -> str | None:
-        return getattr(self._source, "receive_error", None)
+        error = getattr(self._source, "receive_error", None)
+        return localize_error(self.language, error) if error else None
 
     async def start(self, handler: MessageHandler) -> None:
         self._bot_open_id = (await self._client.bot_info())["open_id"]
@@ -172,7 +174,7 @@ class FeishuChannel(Channel):
         async def edit(message_id: str, text: str) -> None:
             await self._client.update_card(message_id, text_card(text))
 
-        return EditStream(send, edit, max_chars=MAX_CARD_CHARS, interval=1.0)
+        return EditStream(send, edit, max_chars=MAX_CARD_CHARS, interval=1.0, lang=self.language)
 
     async def send_buttons(
         self, chat_id: str, text: str, rows: Sequence[Sequence[Button]],
@@ -206,10 +208,10 @@ class FeishuChannel(Channel):
     async def download(self, attachment: Attachment, dest: Path, *, max_bytes: int) -> None:
         message_id, _, file_key = attachment.file_id.partition(":")
         if not message_id or not file_key:
-            raise UserFacingError("飞书消息或资源标识无效")
+            raise UserFacingError(t(self.language, 'feishu.bad_resource'))
         kind = "image" if attachment.kind == "image" else "file"
         await self._client.download_resource(message_id, file_key, kind, dest, max_bytes=max_bytes)
 
     async def check(self) -> str:
         bot = await self._client.bot_info()
-        return f"已连接 {bot['app_name']}"
+        return t(self.language, 'feishu.connected', name=bot['app_name'])

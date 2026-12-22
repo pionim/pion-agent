@@ -6,6 +6,7 @@ from secrets import token_hex
 from typing import TYPE_CHECKING, Literal
 
 from pion_agent.channels.base import Button
+from pion_agent.i18n import Lang, t
 
 if TYPE_CHECKING:
     from pion_agent.gateway import Gateway
@@ -81,19 +82,20 @@ class _PendingPrompt:
             return Answer("text", text)
         return None
 
-    def closed_text(self, answer: Answer) -> str:
+    def closed_text(self, answer: Answer, lang: Lang) -> str:
         if answer.kind == "button":
             label = next(option.label for option in self.options if option.data == answer.value)
-            return f"已选择：{label}"
+            return t(lang, "chat.prompt_selected", label=label)
         if answer.kind == "text":
-            return "已收到回答"
+            return t(lang, "chat.prompt_received")
         if (
             answer.kind == "cancelled" and self.race is not None
             and self.race.winner != self.target and self.race.answer is not None
             and self.race.answer.kind in {"button", "text"} and not self.race.cancelled()
         ):
-            return "已在别处处理"
-        return "已超时" if answer.kind == "timeout" else "已取消"
+            return t(lang, "chat.prompt_handled_elsewhere")
+        key = "chat.prompt_timeout" if answer.kind == "timeout" else "chat.prompt_cancelled"
+        return t(lang, key)
 
 
 class Prompter:
@@ -204,7 +206,10 @@ class Prompter:
                 await asyncio.gather(cancel_task, return_exceptions=True)
             if prompt.message_id is not None:
                 try:
-                    render = closed_text if closed_text is not None else prompt.closed_text
-                    await channel.close_buttons(target[1], prompt.message_id, render(answer))
+                    note = (
+                        closed_text(answer) if closed_text is not None
+                        else prompt.closed_text(answer, self._gateway.language)
+                    )
+                    await channel.close_buttons(target[1], prompt.message_id, note)
                 except Exception as error:  # noqa: BLE001 — 收尾失败不改变已获得的答案。
                     _logger.warning("无法关闭提问（%s）。", type(error).__name__)

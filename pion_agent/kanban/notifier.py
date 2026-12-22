@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pion_agent.i18n import Lang, resolve_language, t
 from pion_agent.identity import PairingError
 
 from .boards import board_dir, list_boards, open_board
@@ -24,17 +25,11 @@ if TYPE_CHECKING:
     from pion_agent.paths import Home
 
 _logger = logging.getLogger(__name__)
-_labels = {
-    "completed": "已完成",
-    "blocked": "已阻塞",
-    "changes_requested": "被要求修改",
-    "review_requested": "等待评审",
-}
 _failures = {"crashed", "timed_out", "violation", "spawn_failed"}
 _reset_failures = {"assigned", "completed", "approved", "unblocked"}
 
 
-def _event_text(board: Board, event: Event) -> str:
+def _event_text(board: Board, event: Event, lang: Lang = "zh") -> str:
     task = board.get(event.task_id)
     if event.kind == "gave_up":
         count = 0
@@ -48,10 +43,10 @@ def _event_text(board: Board, event: Event) -> str:
                     count = 0
                 elif entry.kind in _failures or entry.kind == "gave_up":
                     count += 1
-        label = f"已放弃（连续失败 {count + 1} 次）"
+        label = t(lang, 'kanban_notice.abandoned', count=count + 1)
     else:
-        label = _labels[event.kind]
-    text = f"【看板 #{task.id} {task.title}】{label}：{event.detail}"
+        label = t(lang, f"kanban_notice.{event.kind}")
+    text = t(lang, 'kanban_notice.event', id=task.id, title=task.title, state=label, detail=event.detail)
     if event.kind == "completed" and task.artifacts:
         text += "\n" + "\n".join(task.artifacts)
     return text
@@ -169,7 +164,7 @@ class Notifier:
                 if not self._is_dispatcher():
                     break
                 text = (
-                    _event_text(board, event)
+                    _event_text(board, event, resolve_language(self._config().language))
                     if event.id > retired.get(str(event.task_id), 0)
                     else None
                 )
@@ -189,7 +184,7 @@ class Notifier:
         count = 0
         for event in board.claim_events(subscription.id):
             key = (board.slug, subscription.id, event.id)
-            text = _event_text(board, event)
+            text = _event_text(board, event, resolve_language(self._config().language))
             try:
                 count += await self._send_subscription(subscription, event, text)
             except Exception as error:  # noqa: BLE001 — 渠道失败按事件重试。
@@ -218,6 +213,7 @@ class Notifier:
         return after
 
     async def _send_subscription(self, subscription: Subscription, event: Event, text: str) -> bool:
+        lang = resolve_language(self._config().language)
         target = (subscription.channel, subscription.chat_id)
         if not self._gateway.is_owner_chat(*target):
             return await self._send_home(text)
@@ -226,7 +222,7 @@ class Notifier:
         if mode in {"notify", "both"}:
             sent = await self._gateway.send_text(*target, text)
         if mode in {"wake", "both"}:
-            woke = await self._gateway.wake(*target, text + "\n请查看任务并决定下一步")
+            woke = await self._gateway.wake(*target, text + t(lang, 'kanban_notice.wake'))
             if not woke and not sent:
                 return await self._send_home(text)
             return sent or woke

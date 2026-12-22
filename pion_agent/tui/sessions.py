@@ -7,6 +7,7 @@ from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
 from pion_agent.console import Backend, BackendError
+from pion_agent.i18n import Lang, localize_error, t
 
 from .widgets import plain
 
@@ -20,15 +21,16 @@ class SessionsScreen(ModalScreen[bool]):
     """
     BINDINGS = (Binding("escape", "dismiss(False)", show=False),)
 
-    def __init__(self, backend: Backend, query: str = ""):
+    def __init__(self, backend: Backend, query: str = "", *, lang: Lang = "zh"):
         super().__init__()
         self._backend = backend
+        self._lang = lang
         self._query = plain(query).plain.replace("\n", " ")
 
     def compose(self) -> ComposeResult:
-        yield Input(self._query, placeholder="搜索历史会话，回车确认")
+        yield Input(self._query, placeholder=t(self._lang, 'tui.sessions.search'))
         yield OptionList()
-        yield Static("正在读取历史会话…", id="sessions-message")
+        yield Static(t(self._lang, 'tui.sessions.loading'), id="sessions-message")
 
     async def on_mount(self) -> None:
         await self._load(self._query)
@@ -42,16 +44,16 @@ class SessionsScreen(ModalScreen[bool]):
         try:
             result = await self._backend.request("sessions", **({"query": query} if query else {}))
         except BackendError as error:
-            self._message(str(error), error=True)
+            self._message(localize_error(self._lang, error), error=True)
             return
         rows = result["sessions"]
         for row in rows:
             timestamp = datetime.fromtimestamp(row["created_at"]).strftime("%Y-%m-%d %H:%M")
             preview = row["snippet"] if query else row["preview"]
-            current = " · 当前会话" if row["current"] else ""
-            label = f"#{row['id']} · {timestamp} · {row['count']} 条消息{current}"
+            current = t(self._lang, 'tui.sessions.current') if row["current"] else ""
+            label = t(self._lang, 'tui.sessions.row', id=row['id'], timestamp=timestamp, count=row['count'], current=current)
             listing.add_option(Option(plain(f"{label}\n{preview}" if preview else label), id=str(row["id"])))
-        self._message("" if rows else "没有匹配的会话" if query else "没有历史会话")
+        self._message("" if rows else t(self._lang, 'tui.sessions.no_matches') if query else t(self._lang, 'tui.sessions.no_history'))
 
     def _message(self, text: str, *, error: bool = False) -> None:
         status = self.query_one("#sessions-message", Static)
@@ -62,6 +64,6 @@ class SessionsScreen(ModalScreen[bool]):
         try:
             await self._backend.request("switch", session_id=int(event.option_id))
         except BackendError as error:
-            self._message(str(error), error=True)
+            self._message(localize_error(self._lang, error), error=True)
         else:
             self.dismiss(True)

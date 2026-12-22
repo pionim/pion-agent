@@ -14,8 +14,10 @@ from textual.widgets import Static
 from textual.worker import Worker, WorkerCancelled
 
 from pion_agent.channels.base import slash_command_name
+from pion_agent.config import profile_language
 from pion_agent.console import Backend, BackendError
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import Lang, localize_error, t
 from pion_agent.tools.registry import tool_result_ok
 
 from .kanban import KanbanScreen
@@ -24,19 +26,6 @@ from .sessions import SessionsScreen
 from .widgets import AssistantMessage, ChatInput, PromptCard, ToolLine, plain
 
 _ADMIN = {"/pairing", "/owner", "/toolsets", "/cron", "/plugins", "/mcp"}
-_HELP = """界面命令
-/help  查看帮助
-/exit  退出
-/pairing、/owner、/toolsets、/cron、/plugins、/mcp  执行管理命令
-/manage、F2  管理面板
-/sessions [关键词]、F3  历史会话
-/kanban、Ctrl+K  看板
-网关命令
-/start  打个招呼
-/reset、/new  开始新会话
-/stop  停止当前回复
-/compress  压缩当前会话的上下文
-/model  查看或切换对话模型"""
 
 
 class ChatApp(App[int]):
@@ -70,11 +59,12 @@ class ChatApp(App[int]):
     )
 
     def __init__(
-        self, backend_factory: Callable[[], Awaitable[Backend]], *, cwd: str | None = None,
+        self, backend_factory: Callable[[], Awaitable[Backend]], *, cwd: str | None = None, lang: Lang = "zh",
     ):
         super().__init__()
         self._backend_factory = backend_factory
         self._cwd = cwd
+        self._lang = lang
         self._backend: Backend | None = None
         self._connected = False
         self._status: dict = {}
@@ -90,9 +80,9 @@ class ChatApp(App[int]):
         self._card: PromptCard | None = None
         self._connection_worker: Worker | None = None
         self._poll_worker: Worker | None = None
-        self._input = ChatInput()
+        self._input = ChatInput(self._lang)
         self._record = VerticalScroll(id="transcript")
-        self._title = Static("pion-agent · 模型 — · 会话 #—", id="title", markup=False)
+        self._title = Static(t(self._lang, "tui.title", model="—", session="—"), id="title", markup=False)
         self._reasoning_status = ""
         self._footer = Static("", id="status", markup=False)
         self._banner = Static("", id="banner", markup=False)
@@ -101,7 +91,7 @@ class ChatApp(App[int]):
     def compose(self) -> ComposeResult:
         with Horizontal(id="header"):
             yield self._title
-            yield Static(" 主人", id="owner", markup=False)
+            yield Static(t(self._lang, "tui.owner"), id="owner", markup=False)
         yield self._record
         yield self._banner
         yield self._input
@@ -137,7 +127,7 @@ class ChatApp(App[int]):
                     status = await backend.request("status")
                     history = await backend.request("history")
                     if backend.closed.is_set():
-                        raise BackendError("网关已断开")
+                        raise BackendError(t(self._lang, "tui.disconnected"))
                     await self._load_history(history)
                     self._status = status
                     self._set_busy(status["busy"])
@@ -149,7 +139,7 @@ class ChatApp(App[int]):
                 await backend.closed.wait()
             except UserFacingError as error:
                 if not connected_once and (backend is None or not backend.closed.is_set()):
-                    self.exit(1, return_code=1, message=plain(str(error)))
+                    self.exit(1, return_code=1, message=plain(localize_error(self._lang, error)))
                     return
                 retry_delay = True
             finally:
@@ -164,7 +154,7 @@ class ChatApp(App[int]):
 
     async def _disconnect(self) -> None:
         self._input.disabled = True
-        self._show_banner("网关已断开，正在重连…")
+        self._show_banner(t(self._lang, "tui.reconnecting"))
         self._last_interrupt = None
         self._set_busy(False)
         if self._poll_worker is not None:
@@ -185,11 +175,11 @@ class ChatApp(App[int]):
             if role == "assistant":
                 rows.append(AssistantMessage(text))
             elif role == "tool":
-                line = ToolLine(item.get("name") or "工具", item.get("arguments", ""), expandable=False)
+                line = ToolLine(item.get("name") or t(self._lang, "tui.tool"), item.get("arguments", ""), expandable=False)
                 line.finish(item["ok"] if "ok" in item else tool_result_ok(text))
                 rows.append(line)
             else:
-                rows.append(Static(plain(f"你：{text}")))
+                rows.append(Static(plain(t(self._lang, "tui.you", text=text))))
         if rows:
             await self._record.mount(*rows)
         self._record.anchor()
@@ -207,7 +197,7 @@ class ChatApp(App[int]):
             status = await backend.request("status")
         except BackendError as error:
             if self._backend is backend and not backend.closed.is_set():
-                await self._notice(str(error), error=True)
+                await self._notice(localize_error(self._lang, error), error=True)
         else:
             if self._backend is backend:
                 self._status = status
@@ -230,14 +220,14 @@ class ChatApp(App[int]):
     def _render_status(self) -> None:
         model = self._status.get("model") or "—"
         session = self._status.get("session_id")
-        self._title.update(plain(f"pion-agent · 模型 {model} · 会话 #{session if session is not None else '—'}"))
+        self._title.update(plain(t(self._lang, "tui.title", model=model, session=session if session is not None else "—")))
         symbols = {"ok": "●", "off": "○", "error": "✗"}
         parts = [f"{row['label']} {symbols[row['state']]}" for row in self._status.get("channels", [])]
-        parts.append(f"待批准配对 {len(self._status.get('pending', []))}")
+        parts.append(t(self._lang, "tui.pending_pairs", count=len(self._status.get("pending", []))))
         if self._status.get("mode") == "standalone":
-            parts.insert(0, "网关未运行（仅本机对话）")
+            parts.insert(0, t(self._lang, "tui.standalone"))
         if self._busy:
-            parts.insert(0, self._reasoning_status or "回复中")
+            parts.insert(0, self._reasoning_status or t(self._lang, "tui.replying"))
         self._footer.update(plain(" · ".join(parts)))
 
     def _show_banner(self, text: str) -> None:
@@ -343,14 +333,14 @@ class ChatApp(App[int]):
         except BackendError as error:
             async with self._events_lock:
                 if self._backend is backend and self._card is card:
-                    await self._close_prompt(card.message_id, str(error), error=True)
+                    await self._close_prompt(card.message_id, localize_error(self._lang, error), error=True)
 
     def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
         command, *arguments = event.text.strip().split(maxsplit=1)
         if command == "/exit":
             self.action_quit()
         elif command == "/help":
-            self.run_worker(self._notice(_HELP))
+            self.run_worker(self._notice(t(self._lang, "tui.help")))
         elif command == "/manage":
             self.action_manage()
         elif command == "/sessions":
@@ -365,7 +355,7 @@ class ChatApp(App[int]):
             try:
                 reply = await backend.request("kanban", view="command", line=text.strip().split(maxsplit=1)[1])
             except BackendError as error:
-                await self._notice(str(error), error=True)
+                await self._notice(localize_error(self._lang, error), error=True)
             else:
                 if self._backend is backend:
                     await self._notice(reply["output"], error=reply["code"] != 0)
@@ -374,18 +364,18 @@ class ChatApp(App[int]):
             try:
                 words = shlex.split(text) if command in {"/cron", "/mcp", "/plugins"} else text.split()
             except ValueError:
-                await self._notice("命令中的引号或转义有误", error=True)
+                await self._notice(t(self._lang, "tui.invalid_quoting"), error=True)
                 return
             try:
                 result = await backend.request("admin", argv=[command[1:], *words[1:]])
             except BackendError as error:
-                await self._notice(str(error), error=True)
+                await self._notice(localize_error(self._lang, error), error=True)
             else:
                 if self._backend is backend:
                     await self._notice(result["output"], error=result["code"] != 0)
                     self._poll_status()
             return
-        await self._record.mount(Static(plain(f"你：{text}")))
+        await self._record.mount(Static(plain(t(self._lang, "tui.you", text=text))))
         self._record.anchor()
         await self._send(backend, text, starts_turn=not slash_command_name(text))
 
@@ -405,7 +395,7 @@ class ChatApp(App[int]):
             if self._backend is backend:
                 if revision == self._busy_revision:
                     self._set_busy(was_busy)
-                await self._notice(str(error), error=True)
+                await self._notice(localize_error(self._lang, error), error=True)
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action == "interrupt" and len(self.screen_stack) > 1:
@@ -426,9 +416,9 @@ class ChatApp(App[int]):
         else:
             self._last_interrupt = now
             if self._connected:
-                self._show_banner("再按一次退出")
+                self._show_banner(t(self._lang, "tui.quit"))
             else:
-                self._show_banner("网关已断开，正在重连… · 再按一次退出")
+                self._show_banner(t(self._lang, "tui.reconnecting_quit"))
 
     def on_key(self, event: events.Key) -> None:
         if self._connected:
@@ -449,14 +439,14 @@ class ChatApp(App[int]):
 
     def action_kanban(self) -> None:
         if len(self.screen_stack) == 1 and self._connected and self._backend is not None:
-            self.push_screen(KanbanScreen(self._backend), self._kanban_closed)
+            self.push_screen(KanbanScreen(self._backend, lang=self._lang), self._kanban_closed)
 
     def _kanban_closed(self, _result: None) -> None:
         self.call_after_refresh(self._input.focus)
 
     def action_manage(self) -> None:
         if self._connected and self._backend is not None:
-            self.push_screen(ManageScreen(self._backend), self._manage_closed)
+            self.push_screen(ManageScreen(self._backend, lang=self._lang), self._manage_closed)
 
     def _manage_closed(self, _result: None) -> None:
         self.call_after_refresh(self._input.focus)
@@ -474,7 +464,7 @@ class ChatApp(App[int]):
                 else:
                     self.call_after_refresh(self._input.focus)
 
-            self.push_screen(SessionsScreen(backend, query), closed)
+            self.push_screen(SessionsScreen(backend, query, lang=self._lang), closed)
 
     async def _reload_history(self, backend: Backend) -> None:
         async with self._events_lock:
@@ -484,7 +474,7 @@ class ChatApp(App[int]):
                 history = await backend.request("history")
             except BackendError as error:
                 if self._backend is backend:
-                    await self._notice(str(error), error=True)
+                    await self._notice(localize_error(self._lang, error), error=True)
             else:
                 if self._backend is backend:
                     self._stream = None
@@ -532,7 +522,7 @@ def run_tui(runtime_factory, home) -> int:
                     local_backend = InProcessBackend(service)
                 return local_backend
 
-            app = ChatApp(factory, cwd=cwd)
+            app = ChatApp(factory, cwd=cwd, lang=profile_language(home))
             await app.run_async()
             return app.return_code if app.return_code is not None else 0
 

@@ -13,6 +13,7 @@ from pion_agent.channels.base import (
     Sender,
 )
 from pion_agent.console import BackendError
+from pion_agent.i18n import t
 
 LOCAL_SENDER = Sender("local", "主人")
 EventCallback = Callable[[dict], Awaitable[None]]
@@ -39,7 +40,7 @@ class _ConsoleStream:
         length = len(output)
         output = self._channel.redact(output)
         if len(output) > 4000:
-            output = f"{output[:4000]}\n（已截断，共 {length} 字符）"
+            output = t(self._channel.language, 'console.tool_truncated', output=output[:4000], length=length)
         await self._channel.emit("tool_result", call_id=call_id, output=output)
 
     async def on_tool_end(self, call_id: str, name: str, ok: bool, seconds: float) -> None:
@@ -117,11 +118,11 @@ class ConsoleChannel(Channel):
         self._handler = None
 
     async def check(self) -> str:
-        return "本机控制台可用"
+        return t(self.language, 'console.ready')
 
     async def send(self, text: str, *, cwd: str | None = None) -> None:
         if self._handler is None:
-            raise BackendError("控制台渠道尚未启动")
+            raise BackendError(t(self.language, 'console.not_started'))
         await self._handler.on_message(InboundMessage(
             self.name, uuid4().hex, "local", "dm", LOCAL_SENDER, text, local_cwd=cwd,
         ))
@@ -146,7 +147,7 @@ class ConsoleChannel(Channel):
                 ],
             )
             if not delivered:
-                raise BackendError("没有可接收提问的界面")
+                raise BackendError(t(self.language, 'console.prompts_unavailable'))
         finally:
             del self._delivering[message_id]
             ready.set()
@@ -155,12 +156,12 @@ class ConsoleChannel(Channel):
     async def answer(self, message_id: str, value: str) -> None:
         handler = self._handler
         if handler is None:
-            raise BackendError("控制台渠道尚未启动")
+            raise BackendError(t(self.language, 'console.not_started'))
         ready = self._delivering.get(message_id)
         if ready is not None:
             await ready.wait()
         interaction_id = uuid4().hex
-        self._answers[interaction_id] = "这条请求已失效"
+        self._answers[interaction_id] = t(self.language, 'console.expired')
         try:
             await handler.on_interaction(Interaction(
                 self.name, interaction_id, "local", message_id, LOCAL_SENDER, value,

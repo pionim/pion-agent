@@ -23,11 +23,11 @@ from pion_agent.channels.base import (
 )
 from pion_agent.config import ApiChannelConfig
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import t
 from pion_agent.identity import Role
 from pion_agent.llm import usage_reporter
 
 _logger = logging.getLogger(__name__)
-_INTERNAL_ERROR = "出错了：无法完成对话"
 
 
 @dataclass(eq=False)
@@ -173,7 +173,7 @@ class ApiChannel(Channel):
             self._handler = None
 
     async def check(self) -> str:
-        return f"OpenAI 兼容入口监听地址：{self._config.host}:{self.port}"
+        return t(self.language, "api.listening", host=self._config.host, port=self.port)
 
     def submit(
         self, key: ApiKey, session_id: str, text: str, pictures: list[tuple[str, bytes]],
@@ -226,7 +226,7 @@ class ApiChannel(Channel):
                 except Exception as error:  # noqa: BLE001 — 单次请求失败不能中止整个队列。
                     _logger.error("处理 OpenAI 兼容入口请求时出错（%s）。", type(error).__name__)
                 finally:
-                    await turn.finish(note=_INTERNAL_ERROR)
+                    await turn.finish(note=t(self.language, "chat.turn_failed"))
                     for file_id in turn.images:
                         self._images.pop(file_id)
                     session.queue.popleft()
@@ -234,7 +234,7 @@ class ApiChannel(Channel):
         finally:
             # 停止监听时释放尚未开始的请求。
             for turn in session.queue:
-                await turn.finish(note=_INTERNAL_ERROR)
+                await turn.finish(note=t(self.language, "chat.turn_failed"))
             self._pending -= len(session.queue)
             del self._sessions[chat_id]
 

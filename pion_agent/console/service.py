@@ -12,6 +12,7 @@ from pion_agent.console import BackendError
 from pion_agent.console.channel import ConsoleChannel, EventCallback
 from pion_agent.errors import UserFacingError
 from pion_agent.gateway import Gateway
+from pion_agent.i18n import Lang, localize_error, t
 from pion_agent.identity import Role
 from pion_agent.kanban import boards
 from pion_agent.plugins.discovery import discover
@@ -24,49 +25,54 @@ if TYPE_CHECKING:
 
 _KEY = "local:dm:local"
 _SCOPE = SearchScope(conversation_key=_KEY)
-_CHANNEL_LABELS = {
-    "pion": "Pion IM", "telegram": "Telegram", "feishu": "飞书/Lark", "api": "OpenAI 兼容入口",
-}
+
+
+def _channel_labels(lang: Lang) -> dict[str, str]:
+    return {
+        "pion": "Pion IM", "telegram": "Telegram", "feishu": t(lang, 'console.feishu'), "api": t(lang, 'console.api'),
+    }
+
+
 _REQUIRED = {
     "status": {}, "reload": {}, "send": {"text": str}, "answer": {"message_id": str, "value": str},
     "kanban_approve": {
         "board": str, "task_id": int, "profile": str, "action": str, "reason": str,
     },
     "history": {}, "sessions": {}, "switch": {"session_id": int}, "admin": {"argv": list},
-}
+    }
 _OPTIONAL = {
     "history": {"limit": int}, "sessions": {"limit": int, "query": str}, "send": {"cwd": str},
-}
+    }
 _KANBAN_VIEWS = {
     "board": ({"view": str}, {"board": str}),
     "task": ({"view": str, "task_id": int}, {"board": str}),
     "command": ({"view": str, "line": str}, {}),
-}
+    }
 _KANBAN_COLUMNS = ("triage", "todo", "ready", "running", "blocked", "review", "done")
 
 
-def _validate(op: str, params: dict) -> None:
+def _validate(op: str, params: dict, lang: Lang = "zh") -> None:
     if op == "kanban":
         view = params.get("view") if isinstance(params, dict) else None
         if not isinstance(view, str) or view not in _KANBAN_VIEWS:
-            raise BackendError("未知的看板视图")
+            raise BackendError(t(lang, 'console.bad_view'))
         required, optional = _KANBAN_VIEWS[view]
     else:
         if not isinstance(op, str) or op not in _REQUIRED:
-            raise BackendError("未知的控制台操作")
+            raise BackendError(t(lang, 'console.bad_operation'))
         required, optional = _REQUIRED[op], _OPTIONAL.get(op, {})
     allowed = required | optional
     if not isinstance(params, dict) or required.keys() - params.keys():
-        raise BackendError("缺少控制台请求参数")
+        raise BackendError(t(lang, 'console.missing_parameter'))
     if params.keys() - allowed.keys():
-        raise BackendError("控制台请求含有未知参数")
+        raise BackendError(t(lang, 'console.unknown_parameter'))
     for key, value in params.items():
         if type(value) is not allowed[key]:
-            raise BackendError(f"参数 {key} 的类型不正确")
+            raise BackendError(t(lang, 'console.wrong_type', key=key))
         if isinstance(value, int) and not 0 <= value <= 2**63 - 1:
-            raise BackendError(f"参数 {key} 超出范围")
+            raise BackendError(t(lang, 'console.out_of_range', key=key))
     if op == "admin" and not all(isinstance(arg, str) for arg in params["argv"]):
-        raise BackendError("参数 argv 必须是字符串列表")
+        raise BackendError(t(lang, 'console.argv_type'))
 
 
 class ConsoleService:
@@ -98,7 +104,8 @@ class ConsoleService:
         return remove
 
     async def handle(self, op: str, params: dict) -> dict:
-        _validate(op, params)
+        lang = self._gateway.language
+        _validate(op, params, lang)
         if op == "kanban":
             return await asyncio.to_thread(self._kanban, params)
         if op == "kanban_approve":
@@ -119,7 +126,7 @@ class ConsoleService:
         elif op == "send":
             cwd = params.get("cwd")
             if cwd is not None and ("\0" in cwd or not Path(cwd).is_absolute()):
-                raise BackendError("工作目录需为有效的绝对路径")
+                raise BackendError(t(lang, 'console.cwd'))
             await self._channel.send(params["text"], cwd=cwd)
         elif op == "answer":
             await self._channel.answer(params["message_id"], params["value"])
@@ -172,6 +179,7 @@ class ConsoleService:
         return {key: encode(value) for key, value in asdict(record).items()}
 
     async def _kanban_approve(self, params: dict) -> dict:
+        lang = self._gateway.language
         # 发起批准请求的工作进程也会被传输层订阅，只有终端会话可以接收提问。
         unsubscribe = self._subscriptions.pop(asyncio.current_task(), None)
         if unsubscribe is not None:
@@ -184,13 +192,11 @@ class ConsoleService:
         if prompter.can_prompt("local"):
             targets.append(("local", "local"))
         text = self._channel.redact(
-            f"看板任务 #{params['task_id']}（{params['profile']}）"
-            f"请求执行一项有风险的操作（看板：{params['board']}）：\n"
-            f"  {params['action']}\n原因：{params['reason']}"
+            t(lang, 'console.kanban_approval', id=params['task_id'], profile=params['profile'], board=params['board'], action=params['action'], reason=localize_error(lang, params["reason"]))
         )
         answer = await prompter.ask_first(
             tuple(dict.fromkeys(targets)), text,
-            ((Button("允许一次", "once"), Button("拒绝", "deny")),),
+            ((Button(t(lang, 'console.approve'), "once"), Button(t(lang, 'console.deny'), "deny")),),
             timeout=self._runtime.config.approvals_timeout, owner_only=True,
         )
         if answer.kind == "button":
@@ -271,6 +277,7 @@ class ConsoleService:
         }
 
     def _plugins(self) -> list[dict]:
+        lang = self._gateway.language
         runtime = self._runtime
         found = {item.name: item for item in reversed(discover(runtime.home))}
         loaded = {result.name: result for result in runtime.plugins}
@@ -280,13 +287,13 @@ class ConsoleService:
             item = found.get(name)
             result = loaded.get(name)
             if item is None and (result is None or not result.ok):
-                state, detail = "missing", "已启用但未找到插件"
+                state, detail = "missing", t(lang, 'console.plugin_missing')
             elif result is not None:
                 state = "loaded" if result.ok else "failed"
-                detail = result.problem or ("重启后停用" if name not in enabled else "")
+                detail = result.problem or (t(lang, 'console.plugin_restart_disable') if name not in enabled else "")
             else:
                 state = "disabled"
-                detail = item.problem or ("重启后加载" if name in enabled else "")
+                detail = item.problem or (t(lang, 'console.plugin_restart_enable') if name in enabled else "")
             rows.append({
                 "name": self._channel.redact(name),
                 "version": self._channel.redact(item.manifest.version) if item and item.manifest else "",
@@ -304,23 +311,25 @@ class ConsoleService:
         ]
 
     def _channels(self) -> list[dict]:
+        lang = self._gateway.language
         rows = []
-        for name, label in _CHANNEL_LABELS.items():
+        for name, label in _channel_labels(lang).items():
             enabled = getattr(getattr(self._runtime.config, name, None), "enabled", False)
             if not enabled and name != "api":
                 continue
             channel = self._gateway.channel(name)
             if self._mode == "standalone":
-                state, detail = "off", "网关未运行"
+                state, detail = "off", t(lang, 'console.gateway_stopped')
             elif channel is not None:
                 error = channel.health()
                 state, detail = ("error", self._channel.redact(error)) if error else ("ok", "")
             else:
-                state, detail = "off", "重启网关后启用" if enabled else "未启用"
+                state, detail = "off", t(lang, 'console.channel_restart') if enabled else t(lang, 'console.channel_disabled')
             rows.append({"name": name, "label": label, "state": state, "detail": detail})
         return rows
 
     def _history(self, limit: int) -> dict:
+        lang = self._gateway.language
         store = self._runtime.store
         session = store.current_session(_KEY)
         if session is None:
@@ -342,7 +351,7 @@ class ConsoleService:
                     call = pending_calls.pop(message.get("tool_call_id"), {})
                     entries.append({
                         "role": role, "text": "",
-                        "name": self._channel.redact(call.get("name") or message.get("name") or "工具"),
+                        "name": self._channel.redact(call.get("name") or message.get("name") or t(lang, 'console.unnamed_tool')),
                         "arguments": self._channel.redact(call.get("arguments") or ""),
                         "ok": tool_result_ok(text),
                     })
@@ -375,15 +384,17 @@ class ConsoleService:
         return {"sessions": sessions}
 
     def _switch(self, session_id: int) -> None:
+        lang = self._gateway.language
         if self._gateway.is_busy(_KEY):
-            raise BackendError("有轮次正在进行，暂时不能切换会话")
+            raise BackendError(t(lang, 'console.busy'))
         store = self._runtime.store
         session = store.get_session(session_id)
         if session is None or session.conversation_key != _KEY:
-            raise BackendError("找不到该本机会话")
+            raise BackendError(t(lang, 'console.session_missing'))
         store.resume_session(session_id)
 
     async def _admin(self, argv: list[str]) -> dict:
+        lang = self._gateway.language
         from pion_agent.admin import changes_config, run_admin
 
         runtime = self._runtime
@@ -392,5 +403,5 @@ class ConsoleService:
             try:
                 await runtime.reload()
             except UserFacingError as error:
-                output = f"{output.rstrip()}\n配置热加载失败：{error}\n"
+                output = t(lang, 'console.reload_failed', output=output.rstrip(), error=localize_error(lang, error))
         return {"code": code, "output": self._channel.redact(output)}
