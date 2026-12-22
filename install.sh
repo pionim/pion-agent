@@ -155,25 +155,24 @@ progress_begin() {
 }
 
 progress_bar() {
-  local completed="$1" filled hashes='##########' dashes='----------'
-  filled=$((10 * completed / PROGRESS_TOTAL))
-  printf '[%s%s] %s/%s' "${hashes:0:filled}" "${dashes:filled}" "$completed" "$PROGRESS_TOTAL"
+  local filled hashes='##########' dashes='----------'
+  filled=$((10 * PROGRESS_INDEX / PROGRESS_TOTAL))
+  printf '[%s%s] %s/%s' "${hashes:0:filled}" "${dashes:filled}" "$PROGRESS_INDEX" "$PROGRESS_TOTAL"
 }
 
 progress_frame() {
   local frame="$1" spinner="|/-\\"
   printf '\r\033[K%s [%s/%s] %s %ss\n\r\033[K' "${spinner:frame%4:1}" \
     "$PROGRESS_INDEX" "$PROGRESS_TOTAL" "$PROGRESS_TITLE" "$((SECONDS - PROGRESS_STARTED))" >&2
-  progress_bar "$((PROGRESS_INDEX - 1))" >&2
+  progress_bar >&2
   printf '\033[1A' >&2
 }
 
 progress_end() {
-  local state="$1" fd=1 mark="" color="" completed="$PROGRESS_INDEX"
+  local state="$1" fd=1 mark="" color=""
   [ "$PROGRESS_INDEX" -gt 0 ] || return 0
   if [ "$state" = failed ]; then
     fd=2
-    completed=$((PROGRESS_INDEX - 1))
   fi
   if [ "$PROGRESS_TTY" -eq 1 ]; then
     if [ "$state" = failed ]; then
@@ -192,7 +191,7 @@ progress_end() {
   fi
   printf '[%s/%s] %s%s %s\n' "$PROGRESS_INDEX" "$PROGRESS_TOTAL" "$PROGRESS_TITLE" "$mark" "$(msg "$state")" >&"$fd"
   if [ "$PROGRESS_TTY" -eq 1 ]; then
-    progress_bar "$completed" >&"$fd"
+    progress_bar >&"$fd"
     printf '\n' >&"$fd"
   fi
   PROGRESS_INDEX=0
@@ -485,6 +484,11 @@ main() {
 
   progress_end 'done'
   progress_begin 6 6 "$(msg setup_step)"
+  printf '[%s/%s] %s\n' "$PROGRESS_INDEX" "$PROGRESS_TOTAL" "$PROGRESS_TITLE"
+  if [ "$PROGRESS_TTY" -eq 1 ]; then
+    progress_bar
+    printf '\n'
+  fi
   if run_setup "$venv/bin/pion-agent"; then
     progress_end 'done'
   else

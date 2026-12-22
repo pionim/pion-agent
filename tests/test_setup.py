@@ -599,23 +599,26 @@ async def test_setup_window_from_table(home, model, monkeypatch):
     assert load_config(home).providers["test-provider"].models["test-model"].context_window == 8192
 
 
-@pytest.mark.parametrize(("responses", "expected", "invalid", "falls_back"), [
-    (("",), 128000, 0, False),
-    (("yes",), 128000, 0, False),
-    (("2048",), 2048, 0, False),
-    (("n", "3072"), 3072, 0, False),
-    (("abc", "0", "2048"), 2048, 2, False),
-    (("n", "abc", "0", "3072"), 3072, 2, False),
-    (("abc", "0", "-2"), 128000, 3, True),
-    (("abc", "n", "0", "-2"), 128000, 3, True),
+@pytest.mark.parametrize(("responses", "expected", "yes_no_errors", "manual_errors", "falls_back"), [
+    (("",), 128000, 0, 0, False),
+    (("yes",), 128000, 0, 0, False),
+    (("2048",), 2048, 0, 0, False),
+    (("n", "3072"), 3072, 0, 0, False),
+    (("abc", "0", "2048"), 2048, 2, 0, False),
+    (("n", "abc", "0", "3072"), 3072, 0, 2, False),
+    (("abc", "0", "-2"), 128000, 2, 0, True),
+    (("abc", "n", "0", "-2"), 128000, 1, 1, True),
 ])
-async def test_setup_window_default_requires_confirmation(home, model, responses, expected, invalid, falls_back):
+async def test_setup_window_default_requires_confirmation(
+    home, model, responses, expected, yes_no_errors, manual_errors, falls_back,
+):
     model.script_models({"data": [{"id": "test-model"}]})
     model.script(reply("你好"))
     io = ScriptedIO(*answers(model)[:6], *responses, "4", "")
     await setup(home, io)
     assert load_config(home).providers["test-provider"].models["test-model"].context_window == expected
-    assert io.output.count("上下文窗口必须是正整数") == invalid - int(falls_back)
+    assert io.output.count("上下文窗口必须是正整数") == manual_errors
+    assert io.output.count("请输入 Y 或 N。") == yes_no_errors
     assert ("输入无效，保留上下文窗口 128000 tokens。" in io.output) is falls_back
     assert any("128000" in prompt and "[Y/n]" in prompt for prompt, _, _ in io.prompts)
 

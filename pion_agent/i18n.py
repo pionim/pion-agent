@@ -166,6 +166,7 @@ MESSAGES: dict[str, dict[Lang, str]] = {
         "en": 'Use pion-agent model use to configure image and audio models. For local transcription, see docs/media.md.',
         "zh": '配置图像与语音模型可用 pion-agent model use，没有转写服务时可用本地转写，参见 docs/media.md。',
     },
+    "prompts.invalid_yes_no": {"en": 'Please enter Y or N.', "zh": '请输入 Y 或 N。'},
     "prompts.confirm_default": {"en": 'Invalid input. Using the default.', "zh": '输入无效，使用默认选项。'},
     "prompts.narrow": {"en": 'Type to filter the options.', "zh": '输入关键字缩小范围。'},
     "prompts.option_default": {"en": ' (default)', "zh": '（默认）'},

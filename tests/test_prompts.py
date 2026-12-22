@@ -34,22 +34,25 @@ def test_format_choice(default, expected):
     assert format_choice(default) == expected
 
 
-@pytest.mark.parametrize(("answers", "expected", "notice_count"), [
-    (("x", "y"), True, 0),
-    (("x", "是", "maybe"), False, 1),
+@pytest.mark.parametrize(("lang", "retry", "fallback"), [
+    ("en", "Please enter Y or N.", "Invalid input. Using the default."),
+    ("zh", "请输入 Y 或 N。", "输入无效，使用默认选项。"),
 ])
-def test_confirm_reasks_then_defaults(answers, expected, notice_count):
+@pytest.mark.parametrize(("answers", "expected", "exhausted"), [
+    (("x", "y"), True, False),
+    (("x", "是", "maybe"), False, True),
+])
+def test_confirm_reasks_then_defaults(lang, retry, fallback, answers, expected, exhausted):
     replies = iter(answers)
-    prompts = []
-    notices = []
+    events = []
 
     def read(prompt):
-        prompts.append(prompt)
+        events.append(prompt)
         return next(replies)
 
-    assert confirm("继续？", False, read=read, say=notices.append) is expected
-    assert prompts == ["继续？ [y/N] "] * len(answers)
-    assert len(notices) == notice_count
+    assert confirm("Continue?", False, read=read, say=events.append, lang=lang) is expected
+    prompt = "Continue? [y/N] "
+    assert events == [prompt, retry, prompt] + ([retry, prompt, fallback] if exhausted else [])
 
 
 def test_confirm_eof_propagates():
@@ -161,7 +164,7 @@ def test_confirm_localizes_notice_but_keeps_english_choices(lang, notice):
 
     assert prompts.confirm("Continue?", True, lang=lang, read=read, say=output.append)
     assert requests == ["Continue? [Y/n] "] * 3
-    assert output == [notice]
+    assert output == [prompts.t(lang, "prompts.invalid_yes_no")] * 2 + [notice]
 
 
 @pytest.mark.parametrize(("lang", "no_match", "invalid_number", "choose"), [

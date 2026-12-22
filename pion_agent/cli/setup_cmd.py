@@ -143,7 +143,7 @@ def _choose_context_window(
             return number
         invalid += 1
         if invalid < 3:
-            io.say(t(lang, "setup.invalid_window"))
+            io.say(t(lang, "setup.invalid_window" if manual else "prompts.invalid_yes_no"))
     io.say(t(lang, "setup.window_fallback", value=value))
     return value
 

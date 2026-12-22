@@ -611,8 +611,9 @@ def test_non_tty_output_is_plain(e):
     r = e.install(TERM="xterm", LANG="en_US.UTF-8")
     assert r.returncode == 0, out(r)
     steps = [line for line in r.stdout.splitlines() if re.match(r"\[\d/6\]", line)]
-    assert len(steps) == 6
-    assert all(line.endswith(" done") for line in steps)
+    assert len(steps) == 7
+    assert steps[-2] == "[6/6] Configuration wizard..."
+    assert all(line.endswith(" done") for line in steps[:5] + steps[-1:])
     assert "\r" not in out(r) and "\x1b" not in out(r)
 
 
@@ -628,7 +629,8 @@ def test_tty_progress_uses_carriage_return(e):
     rc, output = run_tty(e, LANG="en_US.UTF-8")
     assert rc == 0, output
     assert b"\r\x1b[K" in output
-    assert b"[##########] 6/6" in output
+    assert re.search(rb"\[3/6\][^\n]* [0-9]+s\n\r\x1b\[K\[#####-----\] 3/6", output)
+    assert b"[6/6] Configuration wizard...\n[##########] 6/6\n" in output
     assert b"\x1b[32m" in output
     assert "✓".encode() in output
 

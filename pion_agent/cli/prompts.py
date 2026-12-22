@@ -32,10 +32,12 @@ def confirm(
     say: Callable[[str], None] = print,
     lang: Lang = "zh",
 ) -> bool:
-    for _ in range(3):
+    for attempt in range(3):
         answer = parse_yes_no(read(f"{prompt} {format_choice(default)} "), default)
         if answer is not None:
             return answer
+        if attempt < 2:
+            say(t(lang, "prompts.invalid_yes_no"))
     say(t(lang, "prompts.confirm_default"))
     return default
 
