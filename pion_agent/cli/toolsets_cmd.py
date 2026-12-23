@@ -2,7 +2,12 @@ import sys
 from dataclasses import replace
 
 from pion_agent.browser.manager import browser_unavailable_reason
-from pion_agent.config import Config, group_toolsets_for, update_config
+from pion_agent.config import (
+    Config,
+    _config_transaction,
+    _parse_config,
+    group_toolsets_for,
+)
 from pion_agent.errors import UserFacingError
 from pion_agent.grants import groups_losing_skills, known_group_keys
 from pion_agent.i18n import Lang, resolve_language, t
@@ -23,10 +28,8 @@ def register(commands, *, lang: Lang = "zh") -> None:
         scope.add_argument("--group-default", action="store_true", help=t(lang, 'toolsets.group_scope'))
 
 
-def _write_group_default(home: Home, config: Config, names: list[str], out) -> None:
+def _report_group_default(home: Home, config: Config, names: list[str], out) -> None:
     lang = resolve_language(config.language)
-    previous = config.raw.get("group_defaults")
-    update_config(home, "group_defaults", {**(previous or {}), "toolsets": names}, expected=previous)
     if config.has_group_defaults:
         return
     group_keys = known_group_keys(config, Identity(home.pairing_dir).approved_groups())
@@ -63,25 +66,37 @@ def run(args, home: Home, config: Config, registry: ToolRegistry, out=sys.stdout
     if name not in registered:
         raise UserFacingError(t(lang, 'toolsets.unknown', name=args.name, toolsets=("、" if lang == "zh" else ", ").join(registered)))
 
-    if args.group_default:
-        key, enabled, role = "group-default", group_default, t(lang, 'toolsets.group_default')
-    elif args.restricted:
-        key, enabled, role = "restricted", restricted, t(lang, 'toolsets.restricted')
-    else:
-        key, enabled, role = "owner", owner, t(lang, 'toolsets.owner')
-    names = list(dict.fromkeys(enabled))
-    if args.action == "enable":
-        if name not in names:
-            names.append(name)
-        status = t(lang, 'toolsets.enabled')
-    else:
-        if name in names:
-            names.remove(name)
-        status = t(lang, 'toolsets.disabled')
-    if (name in names) != (name in enabled):
+    with _config_transaction(home) as raw:
+        latest = _parse_config(home, raw)
         if args.group_default:
-            _write_group_default(home, config, names, out)
+            section, key = "group_defaults", "toolsets"
+            enabled = latest.group_default_toolsets
+            if enabled is None:
+                enabled = latest.restricted_toolsets
+            role = t(lang, "toolsets.group_default")
+        elif args.restricted:
+            section, key = "tools", "restricted"
+            enabled = latest.restricted_toolsets
+            role = t(lang, "toolsets.restricted")
         else:
-            update_config(home, f"tools.{key}", names)
+            section, key = "tools", "owner"
+            enabled = latest.owner_toolsets
+            if enabled is None:
+                enabled = sorted(set(registry.toolsets()) | configured_mcp_toolsets(latest))
+            role = t(lang, "toolsets.owner")
+        names = list(dict.fromkeys(enabled))
+        if args.action == "enable":
+            if name not in names:
+                names.append(name)
+            status = t(lang, "toolsets.enabled")
+        else:
+            if name in names:
+                names.remove(name)
+            status = t(lang, "toolsets.disabled")
+        changed = (name in names) != (name in enabled)
+        if changed:
+            raw[section] = {**(raw.get(section) or {}), key: names}
+    if args.group_default and changed:
+        _report_group_default(home, latest, names, out)
     print(t(lang, 'toolsets.changed', status=status, role=role, name=name), file=out)
     return 0

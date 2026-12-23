@@ -11,13 +11,16 @@ from uuid import uuid4
 
 from pion_agent.apikeys import redact_secrets
 from pion_agent.channels.base import Button
-from pion_agent.config import Config, load_config, update_config
+from pion_agent.config import Config, _string_list, modify_config
 from pion_agent.errors import UserFacingError
 from pion_agent.gateway import Gateway
 from pion_agent.i18n import MESSAGES, Lang, resolve_language, t
 from pion_agent.identity import Role
 from pion_agent.paths import Home, resolve_home
 from pion_agent.prompts_io import Prompter
+from pion_agent.skillhub.audit import _display_path
+from pion_agent.skillhub.manage import Plan, SkillApproval
+from pion_agent.skillhub.review import review_details, review_summary
 from pion_agent.tools.registry import ToolContext
 
 
@@ -532,6 +535,40 @@ _cron_delivery: ContextVar[tuple[str | None, Callable[[], bool]] | None] = Conte
 )
 
 
+def _append_approval(
+    home: Home, request_id: str, action: str, risk: Risk, outcome: str,
+    conversation: str, *, skill: dict | None = None,
+) -> None:
+    entry = {
+        "id": request_id,
+        "action": action,
+        "key": risk.key,
+        "conversation": conversation,
+        "outcome": outcome,
+        "allowed": outcome in {"once", "session", "always", "exempt"},
+        "time": datetime.now(UTC).isoformat(),
+    }
+    if skill is not None:
+        entry["skill"] = skill
+    path = home.root / "approvals.log"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as log:
+            os.fchmod(log.fileno(), 0o600)
+            log.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        raise UserFacingError("无法写入审批日志") from None
+
+
+def record_cli_skill_approval(
+    home: Home, plan: Plan, operation: str, summary: str, approved: bool,
+) -> SkillApproval:
+    approval = SkillApproval(plan, uuid4().hex, "once" if approved else "deny")
+    _append_approval(home, approval.id, summary, SKILL_INSTALL, approval.outcome, "cli",
+                     skill=review_details(plan, operation))
+    return approval
+
+
 class ApprovalManager:
     def __init__(self, home: Home, config: Config, prompter: Prompter, gateway: Gateway):
         self._home = home
@@ -558,7 +595,23 @@ class ApprovalManager:
                         break
             except _ShellDepthExceeded:
                 risk = _SHELL_COMPLEXITY
+        _, outcome = await self._check(ctx, action, risk)
+        return outcome in {"once", "session", "always", "exempt"}
+
+    async def check_skill(self, ctx: ToolContext, *, plan: Plan, operation: str) -> SkillApproval:
+        lang = resolve_language(self._config.language)
+        summary = review_summary(plan, operation, lang, compact=True)
+        details = review_details(plan, operation, lambda value: self._redact(_display_path(value), ctx))
+        request_id, outcome = await self._check(ctx, summary, SKILL_INSTALL, skill=details)
+        return SkillApproval(plan, request_id, outcome)
+
+    async def _check(
+        self, ctx: ToolContext, action: str, risk: Risk, *, skill: dict | None = None,
+    ) -> tuple[str, str]:
         request_id = uuid4().hex
+        if skill is not None:
+            lang = resolve_language(self._config.language)
+            action = f"{t(lang, 'skills.review_id', id=request_id)}\n{action}"
         outcome = "cancelled"
         try:
             outcome = await self._decide(ctx, action, risk)
@@ -568,8 +621,11 @@ class ApprovalManager:
                 self._denials.setdefault(ctx.session_id, []).append(
                     t(lang, f"approval.cron_{outcome}", action=self._redact(action, ctx)),
                 )
-            self._record(ctx, request_id, action, risk, outcome)
-        return outcome in {"once", "session", "always", "exempt"}
+            _append_approval(
+                self._home, request_id, self._redact(action, ctx), risk, outcome,
+                ctx.turn.conversation_key, skill=skill,
+            )
+        return request_id, outcome
 
     def session_allowed(self, session_id: int, key: str) -> bool:
         return key not in _REQUIRED_APPROVAL and (session_id, key) in self._session_allow
@@ -591,7 +647,7 @@ class ApprovalManager:
         choices = ("once", "session", "always", "deny") if direct and not required else ("once", "deny")
         options = tuple(Button(t(lang, f"approval.{choice}"), choice) for choice in choices)
         shown = self._redact(action, ctx)
-        if len(shown) > 500:
+        if len(shown) > 500 and risk != SKILL_INSTALL:
             shown = shown[:500] + t(lang, "approval.truncated")
         reason = self._redact(risk.display_reason(lang), ctx)
         prompt = t(lang, "approval.request", action=shown, reason=reason)
@@ -632,34 +688,16 @@ class ApprovalManager:
             self._session_allow.add((ctx.session_id, risk.key))
         if answer.value == "always":
             try:
-                # 多个会话可能同时收到批准，写入前读取最新的持久配置。
-                existing = load_config(self._home).approvals_always_allow
-                keys = tuple(dict.fromkeys((*existing, risk.key)))
-                update_config(self._home, "approvals.always_allow", list(keys))
+                def add_key(current):
+                    existing = _string_list([] if current is None else current, "approvals.always_allow")
+                    return list(dict.fromkeys((*existing, risk.key)))
+
+                keys = modify_config(self._home, "approvals.always_allow", add_key)
             except UserFacingError:
                 return "config_error"
-            self._config = replace(self._config, approvals_always_allow=keys)
+            self._config = replace(self._config, approvals_always_allow=tuple(keys))
         return answer.value
 
     @staticmethod
     def _redact(action: str, ctx: ToolContext) -> str:
         return redact_secrets(action, ctx.redaction_values)
-
-    def _record(self, ctx: ToolContext, request_id: str, action: str, risk: Risk, outcome: str):
-        entry = {
-            "id": request_id,
-            "action": self._redact(action, ctx),
-            "key": risk.key,
-            "conversation": ctx.turn.conversation_key,
-            "outcome": outcome,
-            "allowed": outcome in {"once", "session", "always", "exempt"},
-            "time": datetime.now(UTC).isoformat(),
-        }
-        path = self._home.root / "approvals.log"
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as log:
-                os.fchmod(log.fileno(), 0o600)
-                log.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except OSError:
-            raise UserFacingError("无法写入审批日志") from None

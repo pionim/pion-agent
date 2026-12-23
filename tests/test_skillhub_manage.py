@@ -335,3 +335,19 @@ def test_install_and_update_from_local_git(manage, home, tmp_path, monkeypatch):
     assert plan.changes == ("notes.txt",)
     assert manage.apply_update(home, plan).commit == second
     assert (home.skills_dir / "demo" / "notes.txt").read_text() == "second"
+
+
+@pytest.mark.parametrize("field", ["commit", "source"])
+def test_approval_cannot_be_transferred_to_changed_plan(home, tmp_path, field, manage):
+
+    checkout = manage.Checkout(SkillSource("demo", "https://example.invalid/demo", "", None),
+                               tmp_path, "a" * 40)
+    candidate = manage.Candidate("demo", "Demo", tmp_path, ".")
+    plan = manage.Plan("demo", candidate, checkout, manage.Audit((), (), (), 0), ())
+    approval = manage.SkillApproval(plan, "request-id", "once")
+    value = "b" * 40 if field == "commit" else replace(
+        checkout.source, url="https://example.invalid/new"
+    )
+    changed = replace(plan, checkout=replace(checkout, **{field: value}))
+    with pytest.raises(UserFacingError, match="审批"):
+        manage.apply_install(home, changed, approval=approval)

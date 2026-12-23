@@ -5,6 +5,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from hashlib import blake2b
 from typing import TYPE_CHECKING
 
 from pion_agent.agent import TurnContext, TurnSink
@@ -72,6 +73,21 @@ def _latest_due(job: Job, now: datetime, tz: tzinfo) -> datetime:
         else:
             high = middle
     return latest
+
+
+def _stagger(job: Job, slot: datetime, limit: int) -> timedelta:
+    key = f"{job.id}:{slot.astimezone(UTC).isoformat()}".encode()
+    value = int.from_bytes(blake2b(key, digest_size=8).digest(), "big")
+    return timedelta(seconds=1 + value % limit)
+
+
+def _eligible_at(job: Job, slot: datetime, limit: int, tz: tzinfo) -> datetime:
+    slot = slot.astimezone(UTC)
+    upcoming = next_run(job.schedule, after=slot, tz=tz)
+    if upcoming is not None:
+        gap = upcoming.astimezone(UTC) - slot
+        limit = min(limit, max(0, (gap - timedelta(microseconds=1)) // timedelta(seconds=1)))
+    return slot + _stagger(job, slot, limit) if limit else slot
 
 
 class Scheduler:
@@ -148,11 +164,26 @@ class Scheduler:
             return
         tz = resolve_timezone(config)
         now = self._clock().astimezone(UTC)
+        catch_up_window = timedelta(seconds=2 * config.cron_tick_seconds)
         notices = []
         jobs = sorted(self._jobs.list(), key=lambda job: job.next_run_at or now)
         for job in jobs:
-            due = job.next_run_at is not None and job.next_run_at <= now
-            if job.state != "active" or not (due or job.run_now):
+            if job.state != "active":
+                continue
+            first = job.next_run_at
+            due = first is not None and first <= now
+            limit = 0
+            eligible_at = first
+            if due and config.cron_stagger_seconds and job.schedule.kind != "once":
+                limit = min(config.cron_stagger_seconds, 2 * config.cron_tick_seconds)
+                eligible_at = _eligible_at(job, first, limit, tz)
+                due = eligible_at <= now
+            catch_up = due and now - eligible_at > catch_up_window
+            scheduled = _latest_due(job, now, tz) if catch_up else (first if due else now)
+            if catch_up and limit and _eligible_at(job, scheduled, limit, tz) > now:
+                # Keep the missed slots pending until the newest slot can be claimed.
+                due, catch_up, scheduled = False, False, now
+            if not (due or job.run_now):
                 continue
             overlapping = job.id in self._active
             if not overlapping and len(self._active) >= config.cron_max_parallel:
@@ -165,17 +196,11 @@ class Scheduler:
                     notices.append(t(lang, 'cron_notice.paused_notice', name=job.name, reason=reason))
                     continue
 
-                catch_up = due and now - job.next_run_at > timedelta(
-                    seconds=2 * config.cron_tick_seconds,
-                )
-                scheduled = (
-                    _latest_due(job, now, tz) if catch_up else (job.next_run_at if due else now)
-                )
                 scheduled = _disk_time(scheduled.astimezone(tz))
                 changes = {"run_now": False}
                 if due:
                     upcoming = next_run(
-                        job.schedule, after=now if catch_up else scheduled, tz=tz,
+                        job.schedule, after=now if catch_up and not limit else scheduled, tz=tz,
                     )
                     changes["next_run_at"] = None if upcoming is None else _disk_time(upcoming)
                     if job.schedule.kind == "once":

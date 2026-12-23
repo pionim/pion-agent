@@ -105,6 +105,23 @@ def register(ctx):
     ctx.register_channel("room", factory)
 ```
 
+**平台合同**。新渠道可用 `ctx.register_platform("room", factory)` 登记。清单用
+`provides.channels` 声明渠道名、顶层 `settings: [room_id]` 声明配置键、
+`requires.env` 声明环境变量。工厂只接收一个公开的 `PlatformSettings`，
+其中 `config` 和 `secrets` 分别提供已配置的声明项，均为只读映射。
+设置缺失时，工厂可以返回 `None` 来跳过启动。
+平台合同是 API v1 的新增功能。使用 `settings` 或 `register_platform`
+的插件需要包含此功能的宿主版本。较早版本会以未知字段拒绝包含 `settings` 的清单。
+
+工厂返回同名的 `PluginChannel`。复用 `Channel` 的启动、收事件和流式回复接口，
+并实现 `deliver(chat_id, parts)`。每个 `DeliveryPart` 是文字、文件、图片或语音。
+按请求顺序返回 `DeliveryReceipt`，例如 `DeliveryReceipt((True, False, True))`
+表示第二项投递失败。遇到单项失败时保留其他项的结果，网关会按项反馈。
+普通单条或单附件发送也会调用此方法，流式回复仍使用 `start_stream`。
+如果批次中途抛错，且已确认部分项目成功，可抛出
+`PartialDeliveryError(receipt)`，回执仍须覆盖全部项目，未确认项填 `False`。
+普通异常或格式无效的回执无法确认各项投递状态，请先核实接收情况再重发。
+
 ```sh
 pion-agent plugins list
 pion-agent plugins info hello
@@ -158,4 +175,9 @@ async def test_hello_plugin(tmp_path):
     assert await harness.run_command("hello", "小李") == "你好，小李！"
 ```
 
-`call_tool` 走正式工具分派器，返回模型可见的结果字符串，未知工具名抛出 `KeyError`。`run_command` 执行登记的命令处理函数，返回其回复或 `None`。两种调用默认以主人身份执行，可以通过 `role` 传入 `pion_agent.identity.Role`。辅助模块只加载插件并提供独立调用上下文。需要测试网关、钩子触发时机或渠道收发时，使用对应的集成测试。
+`call_tool` 走正式工具分派器，返回模型可见的结果字符串，未知工具名抛出 `KeyError`。`run_command` 执行登记的命令处理函数，返回其回复或 `None`。两种调用默认以主人身份执行，可以通过 `role` 传入 `pion_agent.identity.Role`。需要测试网关或钩子触发时机时，使用对应的集成测试。
+
+用 `async with harness.platform("room") as fixture` 启停平台。通过
+`fixture.messages` 和 `fixture.interactions` 检查入站事件，通过
+`await fixture.deliver(chat_id, parts)` 发出测试批次并断言回执。
+夹具校验渠道名和回执项数，网络依赖由插件测试替换。

@@ -34,6 +34,29 @@ class Plan:
     audit: Audit
     changes: tuple[str, ...]
 
+    @property
+    def previous_commit(self) -> str | None:
+        return None
+
+    @property
+    def overwritten_edits(self) -> tuple[str, ...]:
+        return ()
+
+
+@dataclass(frozen=True)
+class SkillApproval:
+    plan: Plan
+    id: str
+    outcome: str
+
+
+def _approval_id(plan: Plan, approval: SkillApproval | None) -> str | None:
+    if approval is None:
+        return None
+    if approval.plan is not plan or approval.outcome != "once":
+        raise UserFacingError("技能来源或版本需要重新审批")
+    return approval.id
+
 
 @dataclass(frozen=True)
 class _PreparedPlan(Plan):
@@ -41,6 +64,14 @@ class _PreparedPlan(Plan):
     previous: Record | None
     local_files: dict[str, str]
     local_edits: tuple[str, ...]
+
+    @property
+    def previous_commit(self) -> str | None:
+        return self.previous.commit if self.previous is not None else None
+
+    @property
+    def overwritten_edits(self) -> tuple[str, ...]:
+        return self.local_edits
 
 
 def search(home: Home, sources: Sequence[SkillSource], query: str, *, refresh: bool = False
@@ -105,8 +136,9 @@ def plan_install(home: Home, source: SkillSource, *, name: str | None = None) ->
     candidate = selected[0]
     _check_install_slot(SkillLibrary(home.skills_dir, env={}, toolsets=()), candidate, checkout)
     audit = _audit(candidate)
-    return _PreparedPlan(candidate.name, candidate, checkout, audit, (),
-                         _source_files(candidate.directory), None, {}, ())
+    files = _source_files(candidate.directory)
+    return _PreparedPlan(candidate.name, candidate, checkout, audit, tuple(files),
+                         files, None, {}, ())
 
 
 def plan_update(home: Home, name: str, *, force: bool = False) -> Plan | None:
@@ -205,13 +237,14 @@ def _market_mutation(home: Home) -> Iterator[SkillLibrary]:
         raise UserFacingError("无法修改技能目录，请检查目录权限、磁盘空间与技能名字") from error
 
 
-def _record(plan: Plan, files: dict[str, str]) -> Record:
+def _record(plan: Plan, files: dict[str, str], approval_id: str | None) -> Record:
     checkout = plan.checkout
     return Record(plan.name, checkout.source.url, plan.candidate.relative, checkout.source.ref,
-                  checkout.commit, datetime.now(UTC).isoformat(), files)
+                  checkout.commit, datetime.now(UTC).isoformat(), files, approval_id)
 
 
-def apply_install(home: Home, plan: Plan) -> Record:
+def apply_install(home: Home, plan: Plan, *, approval: SkillApproval | None = None) -> Record:
+    approval_id = _approval_id(plan, approval)
     target = home.skills_dir / _name(plan.name)
     if plan.name != plan.candidate.name:
         raise Rejected("技能名字与安装计划不同")
@@ -220,7 +253,7 @@ def apply_install(home: Home, plan: Plan) -> Record:
         with library._mutation():
             _check_install_slot(library, plan.candidate, plan.checkout)
             with _staged(library, plan) as (staged, files):
-                record = _record(plan, files)
+                record = _record(plan, files, approval_id)
                 staged.rename(target)
                 try:
                     Records(library.root).put(record)
@@ -230,7 +263,8 @@ def apply_install(home: Home, plan: Plan) -> Record:
     return record
 
 
-def apply_update(home: Home, plan: Plan) -> Record:
+def apply_update(home: Home, plan: Plan, *, approval: SkillApproval | None = None) -> Record:
+    approval_id = _approval_id(plan, approval)
     target = home.skills_dir / _name(plan.name)
     with _market_mutation(home) as library, library._mutation():
         records = Records(library.root)
@@ -242,7 +276,7 @@ def apply_update(home: Home, plan: Plan) -> Record:
         ):
             raise UserFacingError("本地技能在计划后发生变化，请重新检查更新")
         with _staged(library, plan) as (staged, files):
-            record = _record(plan, files)
+            record = _record(plan, files, approval_id)
             trash = library.root / ".trash"
             _mkdir_private(trash)
             library._directory(trash)

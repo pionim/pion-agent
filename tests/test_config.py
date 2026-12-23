@@ -1,11 +1,202 @@
+import multiprocessing
 import stat
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 import yaml
 
 from pion_agent.errors import UserFacingError
+from pion_agent.i18n import localize_error
+
+
+def _concurrent_cli(home, start, command, name):
+    import os
+
+    from pion_agent.cli import main, skill_grants
+
+    module = skill_grants if command in ("add", "remove") else main
+    load = module.load_config
+
+    def synchronized_load(home):
+        config = load(home)
+        module.load_config = load
+        start.wait(timeout=15)
+        return config
+
+    module.load_config = synchronized_load
+    os.environ["PION_AGENT_HOME"] = str(home.root)
+    os.environ["PION_AGENT_PROFILE"] = home.profile
+    if command == "provider":
+        argv = ["model", "add-provider", name, "--base-url", "http://localhost", "--api-key-env", "TEST_KEY"]
+    elif command == "toolset":
+        argv = ["toolsets", "enable", name]
+    else:
+        argv = ["skills", "grant", command, "--global", name]
+    assert main.main(argv) == 0
+
+
+@pytest.mark.parametrize("command", ["add", "remove", "provider", "toolset"])
+def test_concurrent_cli_config_edits(home, api, command):
+    api.update_config(home, "skills.allow", ["keep", "alpha", "beta"] if command == "remove" else ["keep"])
+    api.update_config(home, "tools.owner", [])
+    names = ("browser", "file") if command == "toolset" else ("alpha", "beta")
+    context = multiprocessing.get_context("spawn")
+    start = context.Barrier(2)
+    _run_config_writers(
+        context, _concurrent_cli, [(home, start, command, name) for name in names],
+    )
+    config = api.load_config(home)
+    if command == "provider":
+        assert set(config.providers) == {"alpha", "beta"}
+    elif command == "toolset":
+        assert set(config.owner_toolsets) == set(names)
+    else:
+        assert config.skills_allow == (("alpha", "beta", "keep") if command == "add" else ("keep",))
+
+
+def _concurrent_secret(home, start, name):
+    from pion_agent import config
+
+    read = config._read_text
+
+    def slow_read(path):
+        text = read(path)
+        time.sleep(0.2)
+        return text
+
+    config._read_text = slow_read
+    start.wait(timeout=15)
+    config.set_secret(home, name, "test")
+
+
+def test_concurrent_secret_writes(home, api):
+    context = multiprocessing.get_context("spawn")
+    start = context.Barrier(2)
+    _run_config_writers(context, _concurrent_secret, [(home, start, name) for name in ("ALPHA", "BETA")])
+    assert api.load_env_file(home) == {"ALPHA": "test", "BETA": "test"}
+
+
+def test_setup_api_preserves_settings_added_after_start(home, api):
+    from pion_agent.cli.setup_cmd import _setup_api
+
+    runtime = SimpleNamespace(home=home, config=api.load_config(home))
+    api.update_config(home, "channels.api.tool_progress", False)
+    io = SimpleNamespace(confirm=lambda *a, **kw: True, ask=lambda *a, **kw: "1234", say=lambda *a: None)
+    _setup_api(runtime, io, "en")
+    assert api.load_config(home).api.tool_progress is False
+
+
+def test_config_lock_error_localization():
+    assert localize_error("en", "无法保存 config.yaml，请检查目录权限和磁盘空间") == (
+        "Could not save config.yaml. Check directory permissions and disk space."
+    )
+
+
+def _concurrent_config_writer(home, start, operation):
+    from pion_agent import config
+
+    _slow_config_read(config, start)
+    if operation == "update":
+        config.update_config(home, "language", "en")
+    elif operation == "grant":
+        config.set_skill_grant(home, "global", None, ["example"])
+    else:
+        config.select_model(home, "chat", config.ModelRef("local", "new"))
+
+
+def _compare_and_set_language(home, start, results, value):
+    from pion_agent import config
+
+    _slow_config_read(config, start)
+    try:
+        config.update_config(home, "language", value, expected="en")
+    except UserFacingError as error:
+        results.put(str(error))
+    else:
+        results.put(value)
+
+
+def _slow_config_read(config, start):
+    read_config = config._read_config
+
+    def slow_read(home):
+        raw = read_config(home)
+        time.sleep(0.2)
+        return raw
+
+    config._read_config = slow_read
+    start.wait(timeout=15)
+
+
+def _run_config_writers(context, target, args):
+    workers = [context.Process(target=target, args=arguments) for arguments in args]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+            worker.close()
+
+
+def test_config_writers_preserve_concurrent_changes(home, api):
+    api.update_config(home, "providers.local", {"models": {"old": None}})
+    operations = ["update", "grant", "model"]
+    context = multiprocessing.get_context("spawn")
+    start = context.Barrier(len(operations))
+    _run_config_writers(
+        context, _concurrent_config_writer, [(home, start, op) for op in operations],
+    )
+    raw = yaml.safe_load(home.config_file.read_text(encoding="utf-8"))
+    assert raw["language"] == "en"
+    assert raw["skills"]["allow"] == ["example"]
+    assert raw["providers"]["local"]["models"] == {"old": None, "new": None}
+    assert raw["models"]["chat"] == {"provider": "local", "model": "new"}
+
+
+def test_config_rejects_concurrent_stale_update(home, api):
+    api.update_config(home, "language", "en")
+    values = ["zh", "other"]
+    context = multiprocessing.get_context("spawn")
+    start = context.Barrier(len(values))
+    with context.Manager() as manager:
+        results = manager.Queue()
+        _run_config_writers(
+            context, _compare_and_set_language, [(home, start, results, value) for value in values],
+        )
+        outcomes = {results.get(timeout=5) for _ in values}
+    saved = yaml.safe_load(home.config_file.read_text(encoding="utf-8"))["language"]
+    assert saved in values
+    assert outcomes == {saved, "language 已被其他操作修改"}
+
+
+def test_config_no_op_preserves_file(home, api):
+    original = """# Keep this comment.
+language: en
+skills: &grant {allow: [example]}
+extra: *grant
+providers: {local: {models: {old: null}}}
+models: {chat: {model: old, provider: local}}
+"""
+    home.config_file.write_text(original, encoding="utf-8")
+    before = home.config_file.stat()
+    api.update_config(home, "language", "en", expected="en")
+    api.update_config(home, "skills.allow", ["example"])
+    api.set_skill_grant(home, "global", None, ["example"])
+    api.select_model(home, "chat", api.ModelRef("local", "old"))
+    with pytest.raises(UserFacingError, match="已被其他操作修改"):
+        api.update_config(home, "language", "en", expected="zh")
+    after = home.config_file.stat()
+    assert home.config_file.read_text(encoding="utf-8") == original
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
 
 
 def test_group_defaults_and_grants_are_parsed(home, api):
@@ -360,6 +551,12 @@ def test_config_memory_compression_defaults(home, api):
         assert config.compression_enabled is True
         assert config.compression_threshold == 0.75
         assert config.compression_tail_ratio == 0.2
+        assert config.compression_prepare is False
+
+
+def test_config_enables_prepared_compression(home, api):
+    home.config_file.write_text("compression: {prepare: true}\n", encoding="utf-8")
+    assert api.load_config(home).compression_prepare is True
 
 
 @pytest.mark.parametrize("threshold, tail_ratio", [(0.3, 0.5), (0.95, 0.05)])
@@ -536,6 +733,21 @@ def test_api_channel_defaults_and_validation(home, api):
         home.config_file.write_text(f"channels: {{api: {{{field}: {value}}}}}\n")
         with pytest.raises(UserFacingError, match=rf"channels\.api\.{field}"):
             api.load_config(home)
+
+
+def test_cron_stagger_config(home, api):
+    assert api.load_config(home).cron_stagger_seconds == 0
+    api.update_config(home, "cron.stagger_seconds", 45)
+    assert api.load_config(home).cron_stagger_seconds == 45
+    api.update_config(home, "cron.stagger_seconds", 0)
+    assert api.load_config(home).cron_stagger_seconds == 0
+    for language, message in (("zh", "必须是非负整数"), ("en", "must be a non-negative integer")):
+        for invalid in (-1, 1.5, False):
+            home.config_file.write_text(yaml.safe_dump({
+                "language": language, "cron": {"stagger_seconds": invalid},
+            }))
+            with pytest.raises(UserFacingError, match=rf"cron\.stagger_seconds {message}"):
+                api.load_config(home)
 
 
 def test_cron_delegation_code_defaults_and_validation(home, api, monkeypatch):

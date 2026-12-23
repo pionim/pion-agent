@@ -6,6 +6,7 @@ from pion_agent.config import (
     Config,
     ModelRef,
     load_env_file,
+    modify_config,
     select_model,
     update_config,
 )
@@ -54,22 +55,25 @@ def _label(ref: ModelRef | None, lang: Lang) -> str:
 
 def _add_provider(args, home: Home, config: Config, out) -> None:
     lang = resolve_language(config.language)
-    if args.name in config.providers:
-        raise UserFacingError(t(lang, 'model.exists', name=args.name))
     if not args.name.strip() or not args.base_url.strip():
         raise UserFacingError(t(lang, 'model.provider_required'))
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.api_key_env) is None:
         raise UserFacingError(t(lang, 'model.key_var_invalid'))
     if any(not model.strip() for model in args.model):
         raise UserFacingError(t(lang, 'model.model_required'))
-    providers = dict(config.raw.get("providers", {}))
-    providers[args.name] = {
+    provider = {
         "base_url": args.base_url,
         "api_key_env": args.api_key_env,
         "models": dict.fromkeys(args.model, None),
     }
     key_found = os.environ.get(args.api_key_env) or load_env_file(home).get(args.api_key_env)
-    update_config(home, "providers", providers)
+    def add_provider(current):
+        providers = current or {}
+        if args.name in providers:
+            raise UserFacingError(t(lang, "model.exists", name=args.name))
+        return {**providers, args.name: provider}
+
+    modify_config(home, "providers", add_provider)
     if key_found:
         print(t(lang, 'model.key_found', variable=args.api_key_env), file=out)
     else:

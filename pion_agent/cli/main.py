@@ -113,6 +113,7 @@ class Runtime:
         models = (self.model, self.summarizer)
         try:
             if self.agent is not None:
+                self.agent.stop_preparing()
                 await self.agent.when_models_idle()
             await asyncio.gather(
                 *self._retiring, *(model.aclose() for model in models if model is not None),
@@ -403,7 +404,9 @@ def _run(args, home: Home, lang: Lang | None = None) -> int:
                 print(t(lang, "cli.gateway_restart_required"))
         return code
     if args.command == "doctor":
-        return asyncio.run(doctor_cmd.run(home, check_update=args.check_update))
+        return asyncio.run(doctor_cmd.run(
+            home, check_update=args.check_update, rebuild_search_index=args.rebuild_search_index,
+        ))
     if args.command == "chat" and chat_cmd.use_tui(args):
         return chat_cmd.run_fullscreen(build_runtime, home)
     if args.command in ("chat", "run", "setup"):

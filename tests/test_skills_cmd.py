@@ -1,4 +1,5 @@
 import io
+import json
 
 import pytest
 import yaml
@@ -193,3 +194,26 @@ def _write_skill(home, directory, name, toolsets):
         "name": name, "description": "Example skill", "requires_toolsets": toolsets,
     })
     (path / "SKILL.md").write_text(f"---\n{header}---\n")
+
+
+@pytest.mark.parametrize("answer,outcome", [("y", "once"), ("n", "deny")])
+def test_cli_approval_receipt(cli, monkeypatch, capsys, answer, outcome):
+    home, _ = cli
+    update_config(home, "language", "en")
+    stream = io.StringIO(answer + "\n")
+    monkeypatch.setattr(stream, "isatty", lambda: True)
+    monkeypatch.setattr("sys.stdin", stream)
+    assert main(["skills", "install", URL]) == 0
+    out = capsys.readouterr().out
+    [entry] = map(json.loads, (home.root / "approvals.log").read_text().splitlines())
+    assert entry["outcome"] == outcome
+    assert entry["skill"]["source"]["url"] == "https://***@example.invalid/repo.git"
+    assert entry["skill"]["commit"] == "a" * 40
+    assert entry["skill"]["changes"] == ["SKILL.md", "run.sh"]
+    for label in ("Source:", "Commit:", "Changed files:", "Approval result:", entry["id"]):
+        assert label in out
+    record = Records(home.skills_dir).get("demo")
+    if outcome == "once":
+        assert record.approval_id == entry["id"]
+    else:
+        assert record is None

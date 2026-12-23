@@ -3,6 +3,7 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,8 @@ from pion_agent.apikeys import redact_credentials
 from pion_agent.errors import UserFacingError
 
 _SCHEMA_VERSION = 3
+_CREATE_SEARCH_INDEX = "CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='trigram')"
+_SEARCH_INDEX_SHADOWS = ("config", "content", "data", "docsize", "idx")
 _SCHEMA = (
     """
     CREATE TABLE sessions (
@@ -108,6 +111,112 @@ def _message_text(message: dict) -> str:
     return ""
 
 
+def _indexed_text(message: dict) -> str | None:
+    if message.get("role") in ("user", "assistant"):
+        return _message_text(message) or None
+    return None
+
+
+def _drop_search_index(db: sqlite3.Connection) -> None:
+    try:
+        db.execute("DROP TABLE IF EXISTS messages_fts")
+    except sqlite3.DatabaseError as error:
+        if (error.sqlite_errorcode & 0xff) not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_ERROR):
+            raise
+        # SQLite must connect to a virtual table to drop it normally. If its
+        # shadow tables prevent that, remove only the known FTS schema entry.
+        db.execute("PRAGMA writable_schema = ON")
+        try:
+            cursor = db.execute(
+                "DELETE FROM sqlite_schema WHERE type = 'table' AND name = 'messages_fts' AND sql = ?",
+                (_CREATE_SEARCH_INDEX,),
+            )
+            if cursor.rowcount != 1:
+                raise
+        finally:
+            db.execute("PRAGMA writable_schema = RESET")
+
+    # Also clear leftovers when the virtual table entry was already missing.
+    for suffix in _SEARCH_INDEX_SHADOWS:
+        db.execute(f"DROP TABLE IF EXISTS messages_fts_{suffix}")
+
+
+def _search_index_matches(db: sqlite3.Connection) -> bool:
+    return db.execute("""
+        SELECT 1 FROM messages AS m LEFT JOIN messages_fts AS f ON f.rowid = m.id
+        WHERE f.text IS NOT indexed_text(m.message_json)
+           OR (f.rowid IS NOT NULL AND f.text IS NULL)
+        UNION ALL
+        SELECT 1 FROM messages_fts AS f LEFT JOIN messages AS m ON m.id = f.rowid
+        WHERE m.id IS NULL
+        LIMIT 1
+    """).fetchone() is None
+
+
+def _search_index_integrity(db: sqlite3.Connection) -> bool:
+    if sqlite3.sqlite_version_info >= (3, 44, 0):
+        return db.execute("PRAGMA integrity_check('messages_fts')").fetchall() == [("ok",)]
+
+    # Older SQLite versions cannot check virtual tables through the read-only
+    # pragma. Run the FTS5 command on a disposable copy of the shadow tables.
+    with closing(sqlite3.connect("")) as scratch, scratch:
+        scratch.execute(_CREATE_SEARCH_INDEX)
+        for suffix in _SEARCH_INDEX_SHADOWS:
+            table = f"messages_fts_{suffix}"
+            rows = db.execute(f"SELECT * FROM {table}")
+            placeholders = ", ".join("?" for _ in rows.description)
+            scratch.execute(f"DELETE FROM {table}")
+            scratch.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+        scratch.execute("INSERT INTO messages_fts (messages_fts) VALUES ('integrity-check')")
+    return True
+
+
+def _search_index_healthy(db: sqlite3.Connection) -> bool:
+    tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+    if "messages_fts" not in tables or any(
+        f"messages_fts_{suffix}" not in tables for suffix in _SEARCH_INDEX_SHADOWS
+    ):
+        return False
+    if db.execute("SELECT 1 FROM messages_fts_config WHERE k = 'version'").fetchone() is None:
+        return False
+    try:
+        return _search_index_integrity(db) and _search_index_matches(db)
+    except sqlite3.DatabaseError as error:
+        if (error.sqlite_errorcode & 0xff) == sqlite3.SQLITE_CORRUPT or str(error) in (
+            "invalid fts5 file format", "vtable constructor failed: messages_fts",
+        ):
+            return False
+        raise
+
+
+def maintain_search_index(path: Path, *, rebuild: bool = False) -> bool | None:
+    # A read-only WAL snapshot keeps checks consistent while writers proceed.
+    mode = "rw" if rebuild else "ro"
+    with closing(sqlite3.connect(path.resolve().as_uri() + f"?mode={mode}", uri=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE" if rebuild else "BEGIN")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version in (0, 1, 2):
+            return None
+        if version != _SCHEMA_VERSION:
+            raise ValueError("Unsupported session database schema")
+        db.create_function(
+            "indexed_text", 1, lambda raw: _indexed_text(json.loads(raw)), deterministic=True,
+        )
+        if not rebuild:
+            return _search_index_healthy(db)
+        _drop_search_index(db)
+        db.execute(_CREATE_SEARCH_INDEX)
+        db.execute("""
+            INSERT INTO messages_fts (rowid, text)
+            SELECT id, indexed_text(message_json) FROM messages
+            WHERE indexed_text(message_json) IS NOT NULL
+        """)
+        db.execute("INSERT INTO messages_fts (messages_fts) VALUES ('integrity-check')")
+        if not _search_index_matches(db):
+            raise ValueError("Search index verification failed")
+        return True
+
+
 def _scope_conditions(scope: SearchScope) -> tuple[str, list]:
     conditions, params = [], []
     for condition, value in (
@@ -199,7 +308,7 @@ class Store:
                 UNIQUE (session_id, version)
             )
         """)
-        self._db.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(text, tokenize='trigram')")
+        self._db.execute(_CREATE_SEARCH_INDEX)
         rows = self._db.execute("""
             SELECT m.id, m.message_json, s.created_at
             FROM messages AS m JOIN sessions AS s ON s.id = m.session_id
@@ -275,12 +384,10 @@ class Store:
                 self._index_message(cursor.lastrowid, message)
 
     def _index_message(self, message_id: int, message: dict) -> None:
-        if message.get("role") in ("user", "assistant"):
-            text = _message_text(message)
-            if text:
-                self._db.execute(
-                    "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)", (message_id, text),
-                )
+        if text := _indexed_text(message):
+            self._db.execute(
+                "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)", (message_id, text),
+            )
 
     def get_session_data(self, session_id: int, key: str) -> Any | None:
         row = self._db.execute(

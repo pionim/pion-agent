@@ -67,6 +67,7 @@ from pion_agent.plugins.discovery import discover
 from pion_agent.profiles import list_profiles
 from pion_agent.skillhub import Records
 from pion_agent.skills import SkillLibrary
+from pion_agent.store import maintain_search_index
 from pion_agent.tools import build_registry
 from pion_agent.tools.registry import (
     MODE_EXCLUDED,
@@ -82,6 +83,9 @@ if TYPE_CHECKING:
 
 def register(commands, *, lang: Lang = "zh") -> None:
     parser = commands.add_parser("doctor", help=t(lang, "cli.doctor"))
+    parser.add_argument(
+        "--rebuild-search-index", action="store_true", help=t(lang, "doctor.search_rebuild_help"),
+    )
     parser.add_argument("--check-update", action="store_true", help=t(lang, "doctor.update_help"))
 
 
@@ -633,7 +637,30 @@ def _kanban_diagnostics(home: Home, config: Config) -> list[str]:
     return lines
 
 
-async def _diagnose(home: Home, *, runtime: "Runtime | None" = None) -> tuple[int, list[str]]:
+def _search_index_diagnostic(home: Home, lang: Lang, *, rebuild: bool) -> str:
+    try:
+        home.state_db.stat()
+    except FileNotFoundError:
+        return t(lang, "doctor.search_no_database")
+    except OSError:
+        return t(lang, "doctor.search_check_failed")
+    try:
+        healthy = maintain_search_index(home.state_db, rebuild=rebuild)
+    except (sqlite3.Error, OSError, ValueError):
+        key = "doctor.search_rebuild_failed" if rebuild else "doctor.search_check_failed"
+    else:
+        if healthy is None:
+            key = "doctor.search_legacy_database"
+        elif not healthy:
+            key = "doctor.search_unhealthy"
+        else:
+            key = "doctor.search_rebuilt" if rebuild else "doctor.search_healthy"
+    return t(lang, key)
+
+
+async def _diagnose(
+    home: Home, *, runtime: "Runtime | None" = None, rebuild_search_index: bool = False,
+) -> tuple[int, list[str]]:
     lang = profile_language(home)
     lines = []
     config = None
@@ -697,6 +724,11 @@ async def _diagnose(home: Home, *, runtime: "Runtime | None" = None) -> tuple[in
         mcp_lines = await _mcp_diagnostics(home, config, secrets, plugin_env)
         lines.extend(plugin_lines + mcp_lines)
         status |= int(any(line.startswith("✗") for line in plugin_lines + mcp_lines))
+    search_line = await asyncio.to_thread(
+        _search_index_diagnostic, home, lang, rebuild=rebuild_search_index,
+    )
+    lines.append(search_line)
+    status |= int(search_line.startswith("✗"))
     path = home.console_socket
     active = path.is_socket() and await gateway_running(path)
     if config is None:
@@ -717,8 +749,10 @@ async def run_doctor(runtime: "Runtime") -> tuple[int, list[str]]:
     return await _diagnose(runtime.home, runtime=runtime)
 
 
-async def run(home: Home, *, check_update: bool = False) -> int:
-    status, lines = await _diagnose(home)
+async def run(
+    home: Home, *, check_update: bool = False, rebuild_search_index: bool = False,
+) -> int:
+    status, lines = await _diagnose(home, rebuild_search_index=rebuild_search_index)
     if check_update:
         lines.append(await asyncio.to_thread(doctor_line, home))
     for line in lines:

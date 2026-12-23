@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 from fakes.channel import FakeChannel
-from fakes.model_server import FakeModelServer, reply
+from fakes.model_server import FakeModelServer, _chunk_writer, _start_stream, reply
 from test_gateway import approve, idle
 from test_run import configure_model
 
@@ -343,3 +343,139 @@ async def test_stop_gateway_cancels_pending_synthesis(start):
     await asyncio.wait_for(gateway.stop(), 2)
     assert pending.cancelled() and not gateway._speech_tasks
     assert ch.voices == []
+
+
+@pytest.mark.parametrize("action", ["stop", "next"])
+async def test_late_speech_is_discarded(start, monkeypatch, action):
+    gateway, ch, _, server = await start(mode="on")
+    synthesizing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def synthesize(model, text, **kwargs):
+        synthesizing.set()
+        await release.wait()
+        return AUDIO
+
+    monkeypatch.setattr("pion_agent.gateway.synthesize", synthesize)
+    server.script(reply("第一轮"), reply("```\n第二轮\n```"))
+    await ch.inject("第一问")
+    await asyncio.wait_for(synthesizing.wait(), 3)
+    pending, = gateway._speech_tasks
+    if action == "stop":
+        await ch.inject("/stop")
+        release.set()
+        await asyncio.wait_for(pending, 3)
+    await ch.inject("第二问")
+    await idle(gateway)
+    release.set()
+    await asyncio.wait_for(pending, 3)
+    assert [stream.text for stream in ch.streams] == ["第一轮", "```\n第二轮\n```"]
+    assert ch.voices == ch.sent == []
+
+
+async def test_stop_while_reply_hook_is_pending(start):
+    gateway, ch, runtime, server = await start(mode="off")
+    filtering = asyncio.Event()
+    release = asyncio.Event()
+
+    async def filter_reply(event):
+        if event.text == "第一轮":
+            filtering.set()
+            await release.wait()
+        return event.text
+
+    runtime.agent.hooks.register("pre_send", filter_reply, source="test")
+    server.script(reply("第一轮"), reply("第二轮"))
+    await ch.inject("第一问")
+    await asyncio.wait_for(filtering.wait(), 3)
+    await ch.inject("/stop")
+    await ch.inject("第二问")
+    release.set()
+    await idle(gateway)
+    assert [stream.text for stream in ch.streams] == ["第一轮", "第二轮"]
+    assert ch.streams[0].note is None
+
+
+@pytest.mark.parametrize("action", ["compress", "wake"])
+async def test_pending_speech_survives_non_user_turn(start, monkeypatch, action):
+    gateway, ch, _, server = await start(mode="on")
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def synthesize(model, text, **kwargs):
+        if text == "第一轮":
+            first_started.set()
+            await release.wait()
+        return AUDIO
+
+    monkeypatch.setattr("pion_agent.gateway.synthesize", synthesize)
+    server.script(reply("第一轮"), reply("后台回复"))
+    await ch.inject("第一问")
+    try:
+        await asyncio.wait_for(first_started.wait(), 3)
+        if action == "compress":
+            await ch.inject("/compress")
+        else:
+            assert await gateway.wake("fake", "c1", "后台通知")
+        await idle(gateway)
+        pending = tuple(gateway._speech_tasks)
+    finally:
+        release.set()
+    await asyncio.wait_for(asyncio.gather(*pending), 3)
+    assert len(ch.voices) == (1 if action == "compress" else 2)
+
+
+async def test_stop_filters_partial_reply(start, monkeypatch):
+    from pion_agent.gateway import _StreamSink
+
+    gateway, ch, runtime, server = await start(mode="off")
+    received = asyncio.Event()
+    original = _StreamSink.on_text
+
+    async def on_text(self, delta):
+        await original(self, delta)
+        received.set()
+
+    async def partial(request, payload):
+        response = await _start_stream(request)
+        await _chunk_writer(response, payload)({"role": "assistant", "content": "部分回复"})
+        await asyncio.Future()
+
+    monkeypatch.setattr(_StreamSink, "on_text", on_text)
+    runtime.agent.hooks.register("pre_send", lambda event: f"过滤：{event.text}", source="test")
+    server.script(partial)
+    await ch.inject("问题")
+    await asyncio.wait_for(received.wait(), 3)
+    await ch.inject("/stop")
+    await idle(gateway)
+    stream, = ch.streams
+    assert stream.text == "过滤：部分回复"
+    assert stream.note == "（已中断）"
+    session = runtime.store.current_session("fake:dm:c1")
+    assert "部分回复" in runtime.store.messages(session.id)[-1]["content"]
+
+
+async def test_stop_during_turn_end_keeps_completed_reply(start):
+    gateway, ch, runtime, server = await start(mode="off")
+    ending = asyncio.Event()
+    release = asyncio.Event()
+
+    async def turn_end(event):
+        ending.set()
+        await release.wait()
+
+    runtime.agent.hooks.register("turn_end", turn_end, source="test")
+    runtime.agent.hooks.register("pre_send", lambda event: event.text, source="test")
+    server.script(reply("完整回复"))
+    await ch.inject("问题")
+    try:
+        await asyncio.wait_for(ending.wait(), 3)
+        session = runtime.store.current_session("fake:dm:c1")
+        assert runtime.store.messages(session.id)[-1]["content"] == "完整回复"
+        await ch.inject("/stop")
+    finally:
+        release.set()
+    await idle(gateway)
+    stream, = ch.streams
+    assert stream.text == "完整回复"
+    assert stream.note is None

@@ -1,9 +1,11 @@
 import datetime
+import fcntl
 import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from difflib import get_close_matches
 from io import StringIO
@@ -150,6 +152,7 @@ class Config:
     compression_enabled: bool = True
     compression_threshold: float = 0.75
     compression_tail_ratio: float = 0.2
+    compression_prepare: bool = False
     group_toolsets: dict[str, tuple[str, ...]] = field(default_factory=dict)
     telegram: TelegramChannelConfig = field(default_factory=TelegramChannelConfig)
     feishu: FeishuChannelConfig = field(default_factory=FeishuChannelConfig)
@@ -157,6 +160,7 @@ class Config:
     timezone: str | None = None
     cron_enabled: bool = True
     cron_tick_seconds: int = 30
+    cron_stagger_seconds: int = 0
     cron_max_parallel: int = 3
     cron_max_jobs: int = 200
     delegation_max_concurrent: int = 3
@@ -264,8 +268,8 @@ _CONFIG_KEYS = {
         "notify_interval",
     )),
     "memory": dict.fromkeys(("memory_char_limit", "user_char_limit")),
-    "compression": dict.fromkeys(("enabled", "threshold", "tail_ratio")),
-    "cron": dict.fromkeys(("enabled", "tick_seconds", "max_parallel", "max_jobs")),
+    "compression": dict.fromkeys(("enabled", "threshold", "tail_ratio", "prepare")),
+    "cron": dict.fromkeys(("enabled", "tick_seconds", "stagger_seconds", "max_parallel", "max_jobs")),
     "timezone": None,
     "language": None,
     "delegation": dict.fromkeys(("max_concurrent", "max_iterations", "timeout")),
@@ -381,6 +385,12 @@ def _boolean(value: Any, path: str) -> bool:
 def _positive_int(value: Any, path: str) -> int:
     if type(value) is not int or value <= 0:
         raise UserFacingError(f"{path} 必须是正整数")
+    return value
+
+
+def _nonnegative_int(value: Any, path: str, lang: Lang) -> int:
+    if type(value) is not int or value < 0:
+        raise UserFacingError(t(lang, "config.nonnegative_int", path=path))
     return value
 
 
@@ -605,7 +615,10 @@ def _skill_sources(raw: dict) -> tuple[SkillSource, ...]:
 
 
 def load_config(home: Home) -> Config:
-    raw = _read_config(home)
+    return _parse_config(home, _read_config(home))
+
+
+def _parse_config(home: Home, raw: dict) -> Config:
     plugins = _section(raw, "plugins")
     plugins_enabled = _string_list(plugins.get("enabled", []), "plugins.enabled")
     if len(set(plugins_enabled)) != len(plugins_enabled):
@@ -788,6 +801,7 @@ def load_config(home: Home) -> Config:
             memory.get("user_char_limit", 1375), "memory.user_char_limit",
         ),
         compression_enabled=_boolean(compression_enabled, "compression.enabled"),
+        compression_prepare=_boolean(compression.get("prepare", False), "compression.prepare"),
         compression_threshold=_bounded_float(
             compression.get("threshold", 0.75), "compression.threshold", 0.3, 0.95,
         ),
@@ -798,6 +812,9 @@ def load_config(home: Home) -> Config:
         language=language,
         cron_enabled=_boolean(cron.get("enabled", True), "cron.enabled"),
         cron_tick_seconds=_positive_int(cron.get("tick_seconds", 30), "cron.tick_seconds"),
+        cron_stagger_seconds=_nonnegative_int(
+            cron.get("stagger_seconds", 0), "cron.stagger_seconds", resolve_language(language),
+        ),
         cron_max_parallel=_positive_int(cron.get("max_parallel", 3), "cron.max_parallel"),
         cron_max_jobs=_positive_int(cron.get("max_jobs", 200), "cron.max_jobs"),
         delegation_max_concurrent=_positive_int(
@@ -914,108 +931,154 @@ def set_secret(home: Home, name: str, value: str) -> None:
     if any(character in value for character in ("\r", "\n", "\0")):
         raise UserFacingError("密钥值不能包含换行或空字符")
 
-    lines = []
-    replacement = f"{name}={value}"
-    replaced = False
-    for line in StringIO(_read_text(home.env_file)):
-        if _secret_name(line) != name:
-            lines.append(line)
-        elif not replaced:
-            lines.append(f"{replacement}\n")
-            replaced = True
-    text = "".join(lines)
-    if not replaced:
-        if text and not text.endswith("\n"):
-            text += "\n"
-        text += f"{replacement}\n"
-    _write_text(home, home.env_file, text)
+    with _config_lock(home, home.env_file):
+        before = _read_text(home.env_file)
+        lines = []
+        replacement = f"{name}={value}"
+        replaced = False
+        for line in StringIO(before):
+            if _secret_name(line) != name:
+                lines.append(line)
+            elif not replaced:
+                lines.append(f"{replacement}\n")
+                replaced = True
+        text = "".join(lines)
+        if not replaced:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += f"{replacement}\n"
+        if text != before:
+            _write_text(home, home.env_file, text)
 
 
 _UNCONDITIONAL = object()
 
 
 def update_config(home: Home, path: str, value: Any, *, expected: Any = _UNCONDITIONAL) -> None:
+    def replace_value(current):
+        if expected is not _UNCONDITIONAL and current != expected:
+            raise UserFacingError(f"{path} 已被其他操作修改")
+        return value
+
+    modify_config(home, path, replace_value)
+
+
+def modify_config(home: Home, path: str, modify: Callable[[Any], Any]) -> Any:
+    """Compute a replacement under the write lock without mutating the input."""
     keys = path.split(".")
     if not all(keys):
         raise UserFacingError("配置路径不能包含空键")
 
-    raw = _read_config(home)
-    parent = raw
-    for index, key in enumerate(keys[:-1], start=1):
-        # YAML 别名可能让多个键共享同一个映射。
-        child = _mapping(parent.get(key, {}), ".".join(keys[:index])).copy()
-        parent[key] = child
-        parent = child
-    key = keys[-1]
-    if expected is not _UNCONDITIONAL and parent.get(key) != expected:
-        raise UserFacingError(f"{path} 已被其他操作修改")
-    parent[key] = value
-    _write_config(home, raw)
+    with _config_transaction(home) as raw:
+        updated = raw.copy()
+        parent = updated
+        for index, key in enumerate(keys[:-1], start=1):
+            # YAML 别名可能让多个键共享同一个映射。
+            child = _mapping(parent.get(key, {}), ".".join(keys[:index])).copy()
+            parent[key] = child
+            parent = child
+        key = keys[-1]
+        value = modify(parent.get(key))
+        if key in parent and _dump_config(parent[key]) == _dump_config(value):
+            return value
+        parent[key] = value
+        raw.update(updated)
+        return value
 
 
-def set_skill_grant(home: Home, scope: str, key: str | None, names: list[str] | None) -> None:
-    raw = _read_config(home)
-    if scope in ("group", "dm"):
-        if key is None:
-            raise UserFacingError("请指定渠道:chat_id")
-        section_name = "groups" if scope == "group" else "dms"
-        section = _section(raw, section_name).copy()
-        entry = _section(section, key, f"{section_name}.").copy()
-        if names is None:
-            entry.pop("skills", None)
+def set_skill_grant(
+    home: Home, scope: str, key: str | None,
+    names: list[str] | None | Callable[[Config], list[str]],
+) -> list[str] | None:
+    with _config_transaction(home) as raw:
+        if callable(names):
+            names = names(_parse_config(home, raw))
+        if scope in ("group", "dm"):
+            if key is None:
+                raise UserFacingError("请指定渠道:chat_id")
+            section_name = "groups" if scope == "group" else "dms"
+            section = _section(raw, section_name).copy()
+            entry = _section(section, key, f"{section_name}.").copy()
+            if names is None:
+                entry.pop("skills", None)
+            else:
+                entry["skills"] = names
+            if entry:
+                section[key] = entry
+            else:
+                section.pop(key, None)
         else:
-            entry["skills"] = names
-        if entry:
-            section[key] = entry
-        else:
-            section.pop(key, None)
-    else:
-        section_name, field_name = {
-            "global": ("skills", "allow"),
-            "subagent": ("skills", "subagent"),
-            "group-default": ("group_defaults", "skills"),
-        }[scope]
-        section = (
-            {} if section_name == "group_defaults" and raw.get(section_name) is None
-            else _section(raw, section_name).copy()
-        )
-        if names is None:
-            section.pop(field_name, None)
-        else:
-            section[field_name] = names
-    if section_name == "group_defaults" and not section:
-        if section_name in raw:
-            raw.pop(section_name)
-            _write_config(home, raw)
-    elif section or section_name in raw:
-        raw[section_name] = section
-        _write_config(home, raw)
+            section_name, field_name = {
+                "global": ("skills", "allow"),
+                "subagent": ("skills", "subagent"),
+                "group-default": ("group_defaults", "skills"),
+            }[scope]
+            section = (
+                {} if section_name == "group_defaults" and raw.get(section_name) is None
+                else _section(raw, section_name).copy()
+            )
+            if names is None:
+                section.pop(field_name, None)
+            else:
+                section[field_name] = names
+        if section_name == "group_defaults" and not section:
+            raw.pop(section_name, None)
+        elif section != raw.get(section_name, {}) and (section or section_name in raw):
+            raw[section_name] = section
+        return names
 
 
 def select_model(home: Home, target: str, ref: ModelRef) -> None:
-    raw = _read_config(home)
-    providers = _section(raw, "providers").copy()
-    if ref.provider not in providers:
-        raise UserFacingError(f"不存在的服务商：{ref.provider}")
-    provider = _section(providers, ref.provider, "providers.").copy()
-    models = _section(provider, "models", f"providers.{ref.provider}.").copy()
-    models.setdefault(ref.model, None)
-    provider["models"] = models
-    providers[ref.provider] = provider
-    raw["providers"] = providers
+    with _config_transaction(home) as raw:
+        providers = _section(raw, "providers").copy()
+        if ref.provider not in providers:
+            raise UserFacingError(f"不存在的服务商：{ref.provider}")
+        provider = _section(providers, ref.provider, "providers.").copy()
+        models = _section(provider, "models", f"providers.{ref.provider}.").copy()
+        if ref.model not in models:
+            models[ref.model] = None
+            provider["models"] = models
+            providers[ref.provider] = provider
+            raw["providers"] = providers
 
-    selections = _section(raw, "models").copy()
-    selections[target] = {"provider": ref.provider, "model": ref.model}
-    raw["models"] = selections
-    _write_config(home, raw)
+        selections = _section(raw, "models").copy()
+        selection = {"provider": ref.provider, "model": ref.model}
+        if selections.get(target) != selection:
+            selections[target] = selection
+            raw["models"] = selections
 
 
-def _write_config(home: Home, raw: dict) -> None:
+@contextmanager
+def _config_lock(home: Home, path: Path) -> Iterator[None]:
     try:
-        text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
+        home.ensure()
+        # 锁住目录，原子替换文件时锁仍然有效。
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+    except OSError:
+        raise UserFacingError(f"无法保存 {path.name}，请检查目录权限和磁盘空间") from None
+
+
+@contextmanager
+def _config_transaction(home: Home) -> Iterator[dict]:
+    with _config_lock(home, home.config_file):
+        raw = _read_config(home)
+        before = _dump_config(raw)
+        yield raw
+        after = _dump_config(raw)
+        if after != before:
+            _write_text(home, home.config_file, after)
+
+
+def _dump_config(raw: Any) -> str:
+    try:
+        return yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
     except yaml.YAMLError:
         raise UserFacingError("配置值无法写成 YAML") from None
-    _write_text(home, home.config_file, text)
 
 
 def resolve_model(config, secrets, ref: ModelRef) -> ResolvedModel:

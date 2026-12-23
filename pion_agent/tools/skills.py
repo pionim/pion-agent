@@ -4,10 +4,11 @@ import asyncio
 import json
 import os
 
-from pion_agent.approval import SKILL_INSTALL
+from pion_agent.apikeys import redact_secrets
 from pion_agent.errors import UserFacingError
 from pion_agent.gitio import redact_url
 from pion_agent.grants import skill_grant
+from pion_agent.i18n import localize_error, resolve_language, t
 from pion_agent.identity import Role
 from pion_agent.skillhub import (
     apply_install,
@@ -17,6 +18,8 @@ from pion_agent.skillhub import (
     plan_update,
     remove,
 )
+from pion_agent.skillhub.audit import _display_path
+from pion_agent.skillhub.review import review_details, review_preview, review_result
 from pion_agent.skills import Skill, SkillError, SkillLibrary
 from pion_agent.tools.registry import (
     MAX_RESULT_CHARS,
@@ -128,23 +131,24 @@ async def _market_action(args: dict, ctx: ToolContext) -> dict:
 
     if ctx.cancel.is_set():
         return {"error": "interrupted"}
+    lang = resolve_language(ctx.config.language)
     install = args["action"] == "install"
     required = "source" if install else "name"
     for key in (required, *(("path", "ref", "skill") if install else ())):
         if key != required and key not in args:
             continue
         if not isinstance(args.get(key), str) or not args[key]:
-            return {"error": f"{key} 必须是非空字符串"}
+            return {"error": localize_error(lang, f"{key} 必须是非空字符串")}
 
     if not install and skill_grant(ctx.turn, ctx.config) is not None:
         library, _ = _library(ctx)
         if library.get(args["name"]) is None:
             return {"error": "Unknown skill"}
     if ctx.turn.mode == "delegate":
-        return {"error": "委派模式不能安装或更新技能"}
+        return {"error": localize_error(lang, "委派模式不能安装或更新技能")}
     approvals = ctx.services.get("approvals")
     if approvals is None:
-        return {"error": "无法请求主人批准安装或更新技能"}
+        return {"error": localize_error(lang, "无法请求主人批准安装或更新技能")}
 
     try:
         if install:
@@ -160,41 +164,48 @@ async def _market_action(args: dict, ctx: ToolContext) -> dict:
 
             record = Records(ctx.home.skills_dir)._read().get(args["name"])
             if record is None:
-                return {"error": "技能安装记录已变化，请重新检查更新"}
+                return {"error": localize_error(lang, "技能安装记录已变化，请重新检查更新")}
             return {
                 "name": record.name, "path": str(ctx.home.skills_dir / record.name),
                 "commit": record.commit, "scripts": [], "warnings": [], "up_to_date": True,
             }
 
         audit = plan.audit
-        source = redact_url(plan.checkout.source.url)
-        if len(source) > 160:
-            source = source[:157] + "…"
-        warnings = "；".join(redact_url(warning)[:100] for warning in audit.warnings[:2])
-        summary = (
-            f"{'安装' if install else '更新'}技能 {plan.name}，来源 {source}，"
-            f"提交 {plan.checkout.commit[:7]}，脚本 {len(audit.scripts)} 个，"
-            f"提示 {len(audit.warnings)} 条"
-        )
-        if warnings:
-            summary += f"。{warnings}"
-        approved = await _until_cancelled(
-            approvals.check(ctx, action=summary, risk=SKILL_INSTALL), ctx.cancel,
+        operation = "install" if install else "update"
+        approval = await _until_cancelled(
+            approvals.check_skill(ctx, plan=plan, operation=operation), ctx.cancel,
         )
         if ctx.cancel.is_set():
             return {"error": "interrupted"}
-        if not approved:
-            return {"error": "主人未批准安装或更新技能"}
-        apply = apply_install if install else apply_update
-        record = await asyncio.to_thread(apply, ctx.home, plan)
-        return {
-            "name": record.name, "path": str(ctx.home.skills_dir / record.name),
-            "commit": record.commit, "scripts": [redact_url(path) for path in audit.scripts],
-            "warnings": [redact_url(warning) for warning in audit.warnings],
-            "note": "技能索引从下个会话生效。现在可用 skill_view 读取。",
+        secrets = ctx.redaction_values
+        review = {
+            "id": approval.id,
+            "outcome": approval.outcome,
+            "result": review_result(approval, lang),
+            **review_details(
+                plan, operation, lambda value: redact_secrets(_display_path(value), secrets), compact=True,
+            ),
         }
+        if approval.outcome != "once":
+            return {"error": t(lang, "skills.review_error"), "approval": review}
+        apply = apply_install if install else apply_update
+        try:
+            record = await asyncio.to_thread(apply, ctx.home, plan, approval=approval)
+        except UserFacingError as error:
+            return {"error": redact_url(localize_error(lang, error)), "approval": review}
+        result = {
+            "approval": review,
+            "name": record.name, "path": str(ctx.home.skills_dir / record.name),
+            "commit": record.commit, "scripts": review_preview(audit.scripts, redact_url),
+            "warnings": review_preview(audit.warnings, lambda warning: redact_url(localize_error(lang, warning))),
+            "note": t(lang, "skills.review_note"),
+        }
+        for key, items in (("scripts", audit.scripts), ("warnings", audit.warnings)):
+            if len(items) > len(result[key]):
+                result[f"{key}_count"] = len(items)
+        return result
     except UserFacingError as error:
-        return {"error": redact_url(str(error))}
+        return {"error": redact_url(localize_error(lang, error))}
 
 
 async def _skill_manage(args: dict, ctx: ToolContext) -> dict:

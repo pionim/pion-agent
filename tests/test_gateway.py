@@ -460,3 +460,84 @@ async def test_chat_commands_follow_reloaded_language(running, monkeypatch):
     gateway.reconfigure(replace(gateway._config, language="zh"))
     await ch.inject("/reset")
     assert ch.sent[-1] == ("c1", "已开始新会话。")
+
+
+async def test_stop_before_worker_starts_clears_submission(running):
+    gateway, ch, identity, server, *_ = running
+    approve(identity)
+    await ch.inject("取消这条")
+    await ch.inject("/stop")
+    server.script(reply("下一轮回复"))
+    await ch.inject("下一轮")
+    await idle(gateway)
+    assert len(server.requests) == 1
+    assert [stream.text for stream in ch.streams] == ["下一轮回复"]
+    assert ch.sent == []
+
+
+async def test_stop_during_attachment_download(running, home, monkeypatch):
+    from pion_agent.channels.base import Attachment
+
+    gateway, ch, identity, server, *_ = running
+    approve(identity, owner=True)
+    downloading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def download(attachment, path, *, max_bytes):
+        downloading.set()
+        await release.wait()
+        path.write_bytes(b"attachment")
+
+    monkeypatch.setattr(ch, "download", download)
+    await ch.inject("", kind="file", attachments=(Attachment("file", "1", "slow.txt"),))
+    await asyncio.wait_for(downloading.wait(), 3)
+    await ch.inject("/stop")
+    server.script(reply("下一轮回复"))
+    await ch.inject("下一轮")
+    try:
+        await asyncio.wait_for(gateway.wait_idle(), 1)
+    finally:
+        release.set()
+    assert len(server.requests) == 1
+    assert [stream.text for stream in ch.streams] == ["下一轮回复"]
+    assert ch.sent == []
+    assert list(home.inbox_dir.rglob("*.txt")) == []
+
+
+async def test_stop_pending_approval_keeps_next_turn_approval(running, monkeypatch):
+    from pion_agent.channels.base import Button
+    from pion_agent.prompts_io import Prompter
+
+    gateway, ch, identity, _, agent, _ = running
+    approve(identity, owner=True)
+    displayed = asyncio.Queue()
+    send_buttons = ch.send_buttons
+
+    async def show(*args):
+        message_id = await send_buttons(*args)
+        displayed.put_nowait(message_id)
+        return message_id
+
+    async def run_turn(ctx, text, sink, cancel):
+        answer = await Prompter(gateway).ask(
+            (ctx.channel, ctx.chat_id), text, ((Button("允许", "allow"),),),
+            timeout=3, only_user=ctx.sender_id, cancel=cancel,
+        )
+        if answer.kind == "button":
+            await sink.on_text(text)
+        await sink.on_finish(note=None)
+
+    monkeypatch.setattr(ch, "send_buttons", show)
+    monkeypatch.setattr(agent, "run_turn", run_turn)
+    await ch.inject("旧审批")
+    old = await asyncio.wait_for(displayed.get(), 3)
+    await ch.inject("/stop")
+    await ch.inject("新审批")
+    new = await asyncio.wait_for(displayed.get(), 3)
+    await ch.click(old, ch.buttons[0][2][0][0].data)
+    await ch.click(new, ch.buttons[1][2][0][0].data)
+    await idle(gateway)
+    assert [stream.text for stream in ch.streams] == ["", "新审批"]
+    assert ch.closed[0] == (old, "已取消")
+    assert ch.closed[1][0] == new
+    assert not gateway._pending_prompts

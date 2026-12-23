@@ -5,7 +5,7 @@ import logging
 import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,6 +22,12 @@ from pion_agent.channels.base import (
     Interaction,
     StreamHandle,
     slash_command_name,
+)
+from pion_agent.channels.delivery import (
+    DeliveryPart,
+    DeliveryReceipt,
+    PluginChannel,
+    deliver_parts,
 )
 from pion_agent.cli import kanban_cmd
 from pion_agent.config import Config, ResolvedModel, load_config, update_config
@@ -121,16 +127,17 @@ def conversation_key(message) -> str:
 @dataclass
 class _Chat:
     queue: deque[tuple[
-        TurnContext, str | None, tuple[Attachment, ...], Callable[[dict], None] | None,
+        TurnContext, str | None, tuple[Attachment, ...], Callable[[dict], None] | None, bool,
     ]] = field(default_factory=deque)
     task: asyncio.Task[None] | None = None
     cancel: asyncio.Event | None = None
     sender_id: str | None = None
 
     def interrupt(self) -> bool:
+        queued = bool(self.queue)
         self.queue.clear()
         if self.cancel is None:
-            return False
+            return queued
         self.cancel.set()
         return True
 
@@ -178,6 +185,7 @@ class _StreamSink:
             await on_end(call_id, name, ok, seconds)
 
     async def on_finish(self, *, note: str | None) -> None:
+        # 队列等待本轮收尾。已生成的正文继续过滤，结束提示由 Agent 决定。
         if self.hooks is not None and self.buffered:
             text = "".join(self.buffered)
             filtered = await self.hooks.filter_send(PreSend(self.channel.name, self.chat_id, text))
@@ -218,6 +226,8 @@ class Gateway:
         self._chats: dict[str, _Chat] = {}
         self._owner_dm_senders: dict[tuple[str, str], str] = {}
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        # 自动语音比文字队列活得更久，沿用该轮取消事件作为投递凭据。
+        self._speech_turns: dict[str, set[asyncio.Event]] = {}
         self._speech_tasks: set[asyncio.Task[None]] = set()
         self._stopping = False
 
@@ -282,6 +292,7 @@ class Gateway:
                 prompt.result.set_result(Answer("cancelled"))
         for chat in self._chats.values():
             chat.interrupt()
+        self._speech_turns.clear()
         speech_tasks = tuple(self._speech_tasks)
         for task in speech_tasks:
             task.cancel()
@@ -315,7 +326,9 @@ class Gateway:
             await asyncio.gather(*(asyncio.shield(task) for task in tasks))
 
     def drop_chat(self, channel: str, chat_kind: str, chat_id: str) -> None:
-        chat = self._chats.get(f"{channel}:{chat_kind}:{chat_id}")
+        key = f"{channel}:{chat_kind}:{chat_id}"
+        self._speech_turns.pop(key, None)
+        chat = self._chats.get(key)
         if chat is not None:
             chat.interrupt()
 
@@ -351,8 +364,31 @@ class Gateway:
         ctx = TurnContext(f"{channel}:dm:{chat_id}", channel, chat_id, Role.OWNER,
                           "看板通知", sender_id=sender)
         await self._route_turn(adapter, ctx, f"[看板通知] {text}", "", handled_prompt=False,
-                               attachments=(), sender_role=Role.OWNER)
+                               attachments=(), sender_role=Role.OWNER, background=True)
         return True
+
+    async def deliver(
+        self, channel: str, chat_id: str, parts: tuple[DeliveryPart, ...],
+    ) -> DeliveryReceipt:
+        adapter = self.channel(channel)
+        delivered = [False] * len(parts)
+        if not isinstance(adapter, PluginChannel):
+            return DeliveryReceipt(tuple(delivered))
+        hooks = getattr(self, "_hooks", None)
+        positions = []
+        pending = []
+        for index, part in enumerate(parts):
+            if hooks is not None and part.kind == "text":
+                text = await hooks.filter_send(PreSend(channel, chat_id, part.text))
+                if text is None:
+                    continue
+                part = replace(part, text=text)
+            positions.append(index)
+            pending.append(part)
+        receipt = await deliver_parts(adapter, chat_id, tuple(pending))
+        for index, success in zip(positions, receipt.delivered, strict=True):
+            delivered[index] = success
+        return DeliveryReceipt(tuple(delivered))
 
     async def send_text(self, channel: str, chat_id: str, text: str) -> bool:
         adapter = self.channel(channel)
@@ -615,7 +651,7 @@ class Gateway:
                     return t(self.language, "chat.model_missing", target=target, options=options)
 
                 previous = config.raw.get("models", {}).get("chat")
-                update_config(self._home, "models.chat", choices[target])
+                update_config(self._home, "models.chat", choices[target], expected=previous)
                 try:
                     await self._reload()
                 except UserFacingError as error:
@@ -637,6 +673,7 @@ class Gateway:
     async def _route_turn(
         self, channel: Channel, ctx: TurnContext, text: str, command: str, *,
         handled_prompt: bool, attachments: tuple[Attachment, ...], sender_role: Role,
+        background: bool = False,
     ) -> None:
         key = ctx.conversation_key
         chat = self._chats.get(key)
@@ -651,9 +688,11 @@ class Gateway:
             return
         if command == "stop":
             interrupted = chat is not None and chat.interrupt()
-            if not interrupted and not handled_prompt:
+            speech_pending = self._speech_turns.pop(key, None) is not None
+            if not interrupted and not speech_pending and not handled_prompt:
                 await self.send_text(ctx.channel, ctx.chat_id, t(self.language, "chat.no_active_reply"))
         elif command == "reset":
+            self._speech_turns.pop(key, None)
             if chat is not None:
                 chat.interrupt()
                 if chat.task is not None:
@@ -669,7 +708,10 @@ class Gateway:
             if ctx.chat_kind == "group":
                 text = f"[{ctx.sender_name}] {text}"
             # 网关工作任务可处理多条消息，用量回调随每条消息入队。
-            queued = (ctx, None if command == "compress" else text, attachments, usage_reporter.get())
+            queued = (
+                ctx, None if command == "compress" else text, attachments, usage_reporter.get(),
+                not background and command != "compress",
+            )
             if chat is None:
                 chat = self._chats[key] = _Chat()
                 chat.queue.append(queued)
@@ -680,13 +722,15 @@ class Gateway:
     async def _work(self, channel: Channel, key: str, chat: _Chat) -> None:
         try:
             while chat.queue:
-                ctx, text, attachments, report_usage = chat.queue.popleft()
+                ctx, text, attachments, report_usage, supersedes_speech = chat.queue.popleft()
                 usage_token = usage_reporter.set(report_usage)
                 try:
                     if ctx.chat_kind == "group" and not self._identity.group_approved(
                         ctx.channel, ctx.chat_id,
                     ):
                         return
+                    if supersedes_speech:
+                        self._speech_turns.pop(key, None)
                     chat.cancel = asyncio.Event()
                     chat.sender_id = ctx.sender_id
                     if text is None:
@@ -761,7 +805,9 @@ class Gateway:
                 descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 saved.append(path)
                 os.close(descriptor)
-                await channel.download(attachment, path, max_bytes=limit)
+                await _until_cancelled(channel.download(attachment, path, max_bytes=limit), cancel)
+                if cancel.is_set():
+                    return None
                 path.chmod(0o600)
                 if path.stat().st_size > limit:
                     raise AttachmentTooLarge
@@ -809,7 +855,8 @@ class Gateway:
                 for path in saved:
                     path.unlink(missing_ok=True)
         if not complete:
-            await self.send_text(channel.name, chat_id, reason)
+            if not cancel.is_set():
+                await self.send_text(channel.name, chat_id, reason)
             return None
         if images and not text:
             text = "（图片）"
@@ -850,22 +897,32 @@ class Gateway:
                 spoken = sink.delivered_text
         spoken = _speech_text(spoken)
         if spoken and len(spoken) <= config.voice_max_chars:
-            task = asyncio.create_task(self._send_speech(channel, ctx.chat_id, speech, spoken, config))
+            self._speech_turns.setdefault(ctx.conversation_key, set()).add(cancel)
+            task = asyncio.create_task(self._send_speech(channel, ctx, speech, spoken, config, cancel))
             self._speech_tasks.add(task)
             task.add_done_callback(self._speech_tasks.discard)
 
     async def _send_speech(
-        self, channel: Channel, chat_id: str, model: ResolvedModel, text: str, config: Config,
+        self, channel: Channel, ctx: TurnContext, model: ResolvedModel, text: str,
+        config: Config, turn: asyncio.Event,
     ) -> None:
         try:
             data = await synthesize(
                 model, text, voice=config.voice_name, fmt=config.voice_format,
                 timeout=config.voice_timeout,
             )
+            if self._stopping or turn not in self._speech_turns.get(ctx.conversation_key, ()):
+                return
             suffix = ".ogg" if config.voice_format == "opus" else f".{config.voice_format}"
             path = save_outbox(self._home, data, suffix)
-            await channel.send_voice(chat_id, path)
+            await channel.send_voice(ctx.chat_id, path)
         except MediaError as error:
             _logger.warning("无法附带语音：%s", error)
         except Exception as error:  # noqa: BLE001 — 渠道错误可能包含密钥或服务端正文。
             _logger.warning("无法发送自动语音（%s）。", type(error).__name__)
+        finally:
+            turns = self._speech_turns.get(ctx.conversation_key)
+            if turns is not None:
+                turns.discard(turn)
+                if not turns:
+                    del self._speech_turns[ctx.conversation_key]

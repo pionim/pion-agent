@@ -1,6 +1,6 @@
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -91,3 +91,59 @@ def test_local_changes_detects_new_symlinks(tmp_path, record):
     (tmp_path / "a").write_bytes(b"old")
     (tmp_path / "new-link").symlink_to("a")
     assert local_changes(tmp_path, record) == ["new-link"]
+
+
+def test_legacy_record_has_no_approval(tmp_path, record):
+    data = asdict(record)
+    del data["approval_id"]
+    (tmp_path / ".installed.json").write_text(json.dumps({record.name: data}))
+    assert Records(tmp_path).get(record.name).approval_id is None
+
+
+def test_approval_links_preserve_legacy_disk_schema(tmp_path, record):
+    store = Records(tmp_path)
+    old = replace(record, name="old")
+    approved = replace(record, approval_id="first")
+    store.put(old)
+    store.put(approved)
+    raw = json.loads((tmp_path / ".installed.json").read_text())
+    assert raw == {item.name: {key: value for key, value in asdict(item).items()
+                              if key != "approval_id"} for item in (old, approved)}
+    assert store.get(approved.name) == approved
+
+    # A write from a rolled-back version can replace a skill at the same commit.
+    raw[approved.name]["installed_at"] = "2026-12-15T00:00:00Z"
+    (tmp_path / ".installed.json").write_text(json.dumps(raw))
+    assert store.get(approved.name).approval_id is None
+
+
+def test_inline_approval_is_migrated_on_write(tmp_path, record):
+    approved = replace(record, approval_id="first")
+    path = tmp_path / ".installed.json"
+    path.write_text(json.dumps({record.name: asdict(approved)}))
+    store = Records(tmp_path)
+    assert store.get(record.name) == approved
+    store.put(replace(record, name="another"))
+    assert store.get(record.name) == approved
+    assert all("approval_id" not in item for item in json.loads(path.read_text()).values())
+
+
+def test_failed_record_write_preserves_previous_approval(tmp_path, record, monkeypatch):
+    store = Records(tmp_path)
+    approved = replace(record, approval_id="first")
+    store.put(approved)
+    write = store._write_json
+
+    def fail_install_write(path, data):
+        if path.name == ".installed.json":
+            raise OSError("failed")
+        write(path, data)
+
+    monkeypatch.setattr(store, "_write_json", fail_install_write)
+    newer = replace(approved, commit="b" * 40, approval_id="second")
+    with pytest.raises(UserFacingError):
+        store.put(newer)
+    assert store.get(record.name) == approved
+    monkeypatch.setattr(store, "_write_json", write)
+    store.put(newer)
+    assert store.get(record.name) == newer

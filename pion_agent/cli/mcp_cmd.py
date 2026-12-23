@@ -4,7 +4,7 @@ from dataclasses import replace
 from urllib.parse import urlsplit, urlunsplit
 
 from pion_agent.agent import TurnContext
-from pion_agent.config import _read_config, update_config
+from pion_agent.config import _config_transaction
 from pion_agent.console import BackendError
 from pion_agent.console.transport import SocketBackend
 from pion_agent.errors import UserFacingError
@@ -122,23 +122,23 @@ def _print_list(config, live, out) -> None:
 
 
 def _write(args, home, out, lang: Lang):
-    original = _read_config(home).get("mcp_servers")
-    servers = dict(original or {})
-    name = args.name
-    if args.action == "add":
-        if name in servers:
-            raise UserFacingError(t(lang, 'mcp.duplicate'))
-        servers[name] = _add(args, lang)
-    else:
-        if name not in servers:
-            raise UserFacingError(t(lang, 'mcp.missing'))
-        if args.action == "remove":
-            del servers[name]
+    with _config_transaction(home) as raw:
+        servers = dict(raw.get("mcp_servers") or {})
+        name = args.name
+        if args.action == "add":
+            if name in servers:
+                raise UserFacingError(t(lang, 'mcp.duplicate'))
+            servers[name] = _add(args, lang)
         else:
-            servers[name] = {**servers[name], "enabled": args.action == "enable"}
+            if name not in servers:
+                raise UserFacingError(t(lang, 'mcp.missing'))
+            if args.action == "remove":
+                del servers[name]
+            else:
+                servers[name] = {**servers[name], "enabled": args.action == "enable"}
 
-    parsed = parse_mcp_servers(servers)
-    update_config(home, "mcp_servers", servers, expected=original)
+        parsed = parse_mcp_servers(servers)
+        raw["mcp_servers"] = servers
     if args.action == "add":
         entry = parsed[name]
         if any(len(value) >= 20 and "${" not in value

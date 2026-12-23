@@ -1,6 +1,7 @@
 import asyncio
 import shutil
 import stat
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -185,3 +186,154 @@ def test_existing_plugin_data_is_not_copied(tmp_path):
 
     h = load_plugin(source, home=tmp_path / "home")
     assert list(h.data_dir.iterdir()) == []
+
+
+async def test_platform_contract(tmp_path, caplog):
+    from pion_agent.gateway import Gateway
+    from pion_agent.plugins.api import (
+        DROP,
+        DeliveryPart,
+        DeliveryReceipt,
+        PartialDeliveryError,
+    )
+    from pion_agent.plugins.testing import load_plugin
+    from pion_agent.tools.messaging import _send_message
+
+    source = tmp_path / "sample"
+    source.mkdir()
+    (source / "plugin.yaml").write_text(
+        'name: sample\nversion: "1"\ndescription: Test\napi_version: 1\n'
+        'provides: {channels: [sample]}\nrequires: {env: [SAMPLE_TOKEN]}\n'
+        'settings: [room]\n',
+    )
+    (source / "plugin.py").write_text(
+        """
+from pion_agent.plugins.api import DeliveryReceipt, InboundMessage, PluginChannel, Sender
+
+class Sample(PluginChannel):
+    name = "sample"
+
+    async def start(self, handler):
+        await handler.on_message(InboundMessage(
+            self.name, "event", self.room, "dm", Sender("user", "Tester"), "hello",
+        ))
+
+    async def stop(self):
+        pass
+
+    async def start_stream(self, chat_id):
+        raise NotImplementedError
+
+    async def check(self):
+        return self.room
+
+    async def deliver(self, chat_id, parts):
+        assert chat_id == self.room
+        return DeliveryReceipt(tuple(part.caption != "fail" and part.text != "fail" for part in parts))
+
+def register(ctx):
+    def factory(settings):
+        assert dict(settings.config) == {"room": "test"}
+        assert dict(settings.secrets) == {"SAMPLE_TOKEN": "token"}
+        channel = Sample()
+        channel.room = settings.config["room"]
+        return channel
+    ctx.register_platform("sample", factory)
+""",
+    )
+    harness = load_plugin(
+        source, home=tmp_path / "home", config={"room": "test", "other": 1},
+        secrets={"SAMPLE_TOKEN": "token", "OTHER": "hidden"},
+    )
+    parts = (
+        DeliveryPart("text", text="reply"),
+        DeliveryPart("file", path=tmp_path / "one", caption="fail"),
+        DeliveryPart("image", path=tmp_path / "two"),
+    )
+    async with harness.platform("sample") as fixture:
+        assert [message.text for message in fixture.messages] == ["hello"]
+        assert await fixture.deliver("test", parts) == DeliveryReceipt((True, False, True))
+        fixture.channel.language = "en"
+        await fixture.channel.send_text("test", "reply")
+        await fixture.channel.send_file("test", tmp_path / "one", "ok")
+        with pytest.raises(UserFacingError, match="Channel delivery failed"):
+            await fixture.channel.send_text("test", "fail")
+        with pytest.raises(UserFacingError, match="Channel delivery failed"):
+            await fixture.channel.send_file("test", tmp_path / "one", "fail")
+
+        gateway = Gateway.__new__(Gateway)
+        gateway._channels = {"sample": fixture.channel}
+        assert await gateway.deliver("sample", "test", parts) == DeliveryReceipt((True, False, True))
+
+        gateway._hooks = HookBus()
+
+        async def drop_text(event):
+            return DROP
+
+        gateway._hooks.register("pre_send", drop_text, source="test")
+        assert await gateway.deliver("sample", "test", parts) == DeliveryReceipt((False, False, True))
+
+        files = [str(part.path) for part in parts[1:]]
+        for path in files:
+            Path(path).touch()
+        ctx = ToolContext(
+            TurnContext("sample:dm:test", "sample", "test", Role.OWNER, "Tester"),
+            1, harness._home, replace(harness._config, language="en"), {},
+            asyncio.Event(), {"gateway": gateway},
+        )
+        args = {"text": "fail", "files": files}
+        unconfirmed = "File delivery could not be confirmed. Check whether it arrived before retrying."
+        result = await _send_message(args, ctx)
+        assert result == {
+            "sent": [files[1]],
+            "errors": [{"path": files[0], "error": unconfirmed}],
+        }
+
+        async def invalid_receipt(chat_id, parts):
+            return DeliveryReceipt(())
+
+        fixture.channel.deliver = invalid_receipt
+        with pytest.raises(ValueError, match="逐项对应"):
+            await fixture.deliver("test", parts)
+
+        assert await _send_message(args, ctx) == {
+            "sent": [], "errors": [{"path": path, "error": unconfirmed} for path in files],
+        }
+        assert "InvalidDeliveryReceipt" in caplog.text
+
+        async def broken_batch(chat_id, parts):
+            raise RuntimeError("sensitive details")
+
+        fixture.channel.deliver = broken_batch
+        assert await _send_message(args, ctx) == {
+            "sent": [], "errors": [{"path": path, "error": unconfirmed} for path in files],
+        }
+        assert "RuntimeError" in caplog.text
+        assert "sensitive details" not in caplog.text
+
+        async def interrupted_batch(chat_id, parts):
+            raise PartialDeliveryError(DeliveryReceipt((True, False)))
+
+        fixture.channel.deliver = interrupted_batch
+        assert await _send_message(args, ctx) == {
+            "sent": [files[0]],
+            "errors": [{"path": files[1], "error": unconfirmed}],
+        }
+        assert "投递中断" in caplog.text
+
+
+def test_platform_factory_validation_in_english(home):
+    from pion_agent.config import Config
+    from pion_agent.plugins.api import PluginContext
+    from pion_agent.plugins.manifest import Manifest
+
+    manifest = Manifest("sample", "1", "Test", 1, "", (), (), ("sample",), (), ())
+    config = Config({}, None, None, language="en")
+    with pytest.raises(ValueError, match="The platform factory must be callable"):
+        PluginContext(manifest, home, config, {}).register_platform("sample", None)
+
+    ctx = PluginContext(manifest, home, config, {})
+    ctx.register_platform("sample", lambda settings: object())
+    factory = ctx._pending["渠道"]["sample"]
+    with pytest.raises(ValueError, match="The platform factory must return a PluginChannel or None"):
+        factory(home, config, {})

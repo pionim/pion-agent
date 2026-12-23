@@ -7,7 +7,7 @@ import pytest
 import test_gateway
 
 from pion_agent.agent import TurnContext
-from pion_agent.config import load_config, load_secrets, set_secret
+from pion_agent.config import load_config, load_secrets, set_secret, update_config
 from pion_agent.identity import Role
 from pion_agent.prompts_io import Prompter
 from pion_agent.tools.registry import ToolContext
@@ -289,6 +289,25 @@ async def test_always_allow_is_written_to_config_and_skips_prompt(scenario, risk
     assert persisted.approvals_always_allow == ("power", risk.key)
     assert await manager.check(replace(ctx, session_id=2), action=ACTION, risk=risk) is True
     assert len(channel.buttons) == 1
+
+
+async def test_always_allow_keeps_approval_written_before_lock(scenario, risk, monkeypatch):
+    from pion_agent import config
+
+    case = scenario(yaml="approvals: {mode: on, always_allow: [power]}")
+    _, ctx, _ = case
+    task = await start_check(case, risk)
+    transaction = config._config_transaction
+
+    def write_other_approval(home):
+        monkeypatch.setattr(config, "_config_transaction", transaction)
+        update_config(home, "approvals.always_allow", ["power", "other"])
+        return transaction(home)
+
+    monkeypatch.setattr(config, "_config_transaction", write_other_approval)
+    await click(case[2], "始终允许")
+    assert await task is True
+    assert load_config(ctx.home).approvals_always_allow == ("power", "other", risk.key)
 
 
 async def test_mode_off_allows_without_prompt(scenario, risk):

@@ -8,7 +8,7 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from pion_agent.errors import UserFacingError
@@ -24,12 +24,24 @@ class Record:
     commit: str
     installed_at: str
     files: dict[str, str]
+    approval_id: str | None = None
+
+
+def _disk_record(record: Record) -> dict:
+    data = asdict(record)
+    del data["approval_id"]
+    return data
+
+
+def _version_key(data: dict) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
 class Records:
     def __init__(self, skills_dir: Path):
         self._directory = skills_dir
         self._path = skills_dir / ".installed.json"
+        self._approvals = skills_dir / ".installed-approvals.json"
 
     @contextmanager
     def _locked(self, *, write: bool) -> Iterator[None]:
@@ -45,27 +57,36 @@ class Records:
         except OSError:
             raise UserFacingError("无法读写技能安装记录，请检查目录权限和磁盘空间") from None
 
-    def _read(self) -> dict[str, Record]:
+    @staticmethod
+    def _read_json(path: Path) -> dict:
         try:
-            descriptor = os.open(self._path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             return {}
+        with os.fdopen(descriptor, encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError
+            data = json.load(stream)
+        if not isinstance(data, dict):
+            raise TypeError
+        return data
+
+    def _read(self) -> dict[str, Record]:
         try:
-            with os.fdopen(descriptor, encoding="utf-8") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ValueError
-                data = json.load(stream)
-            if not isinstance(data, dict):
-                raise TypeError
+            data = self._read_json(self._path)
+            approvals = self._read_json(self._approvals) if data else {}
             records = {}
             for name, value in data.items():
                 record = Record(**value)
+                if record.approval_id is None and approvals:
+                    record = replace(record, approval_id=approvals.get(_version_key(_disk_record(record))))
                 if (
                     record.name != name
                     or not all(isinstance(item, str) for item in (
                         record.url, record.path, record.commit, record.installed_at,
                     ))
                     or record.ref is not None and not isinstance(record.ref, str)
+                    or record.approval_id is not None and not isinstance(record.approval_id, str)
                     or not isinstance(record.files, dict)
                     or not all(isinstance(digest, str) for digest in record.files.values())
                 ):
@@ -76,20 +97,30 @@ class Records:
             raise UserFacingError("技能安装记录 .installed.json 已损坏") from None
 
     def _write(self, records: dict[str, Record]) -> None:
+        data = {name: _disk_record(record) for name, record in records.items()}
+        links = {
+            _version_key(data[name]): record.approval_id
+            for name, record in records.items() if record.approval_id is not None
+        }
+        if links:
+            previous = self._read_json(self._approvals)
+            if any(previous.get(key) != value for key, value in links.items()):
+                # Publish links first so a failed record write preserves the old version's link.
+                self._write_json(self._approvals, previous | links)
+        self._write_json(self._path, data)
+
+    def _write_json(self, path: Path, data: dict) -> None:
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=self._directory, delete=False,
             ) as stream:
                 temporary = Path(stream.name)
-                json.dump(
-                    {name: asdict(record) for name, record in records.items()},
-                    stream, ensure_ascii=False, sort_keys=True, indent=2,
-                )
+                json.dump(data, stream, ensure_ascii=False, sort_keys=True, indent=2)
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            temporary.replace(self._path)
+            temporary.replace(path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

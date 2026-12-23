@@ -1,7 +1,7 @@
 """插件作者使用的版本化接口。"""
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -14,8 +14,15 @@ from pion_agent.channels.base import (
     Command,
     InboundMessage,
     Interaction,
+    MessageHandler,
     Sender,
     StreamHandle,
+)
+from pion_agent.channels.delivery import (
+    DeliveryPart,
+    DeliveryReceipt,
+    PartialDeliveryError,
+    PluginChannel,
 )
 from pion_agent.errors import UserFacingError
 from pion_agent.hooks import (
@@ -28,13 +35,15 @@ from pion_agent.hooks import (
     TurnEnd,
     TurnStart,
 )
+from pion_agent.i18n import resolve_language, t
 from pion_agent.identity import Role
 from pion_agent.plugins.manifest import API_VERSION
 from pion_agent.tools.registry import Tool, ToolContext
 
 __all__ = [
     "API_VERSION", "DROP", "Attachment", "Button", "Channel", "Command", "CommandContext",
-    "Deny", "InboundMessage", "Interaction", "PluginContext", "PostToolCall", "PreSend",
+    "DeliveryPart", "DeliveryReceipt", "Deny", "InboundMessage", "Interaction", "MessageHandler",
+    "PartialDeliveryError", "PlatformSettings", "PluginChannel", "PluginContext", "PostToolCall", "PreSend",
     "PreToolCall", "Role", "Sender", "SessionStart", "StreamHandle", "Tool", "ToolContext",
     "TurnContext", "TurnEnd", "TurnStart", "UserFacingError",
 ]
@@ -58,6 +67,12 @@ def _readonly(value):
     return value
 
 
+@dataclass(frozen=True)
+class PlatformSettings:
+    config: Mapping
+    secrets: Mapping[str, str]
+
+
 class _RegistrationError(ValueError):
     pass
 
@@ -70,6 +85,8 @@ class PluginContext:
 
     def __init__(self, manifest, home, config, secrets):
         self.name = manifest.name
+        self._manifest = manifest
+        self._language = resolve_language(config.language)
         self.config = _readonly(config.plugins_config.get(manifest.name, {}))
         self.secrets = MappingProxyType({key: secrets[key] for key in manifest.env if key in secrets})
         self.logger = logging.getLogger(f"pion_agent.plugins.{manifest.name}")
@@ -129,3 +146,23 @@ class PluginContext:
         if not callable(factory):
             self._reject("渠道工厂必须可调用")
         self._record("渠道", name, factory)
+
+    def register_platform(
+        self, name: str, factory: Callable[[PlatformSettings], PluginChannel | None],
+    ) -> None:
+        if not callable(factory):
+            self._reject(t(self._language, "plugin.platform_factory_callable"))
+        manifest = self._manifest
+
+        def build(home, config, secrets):
+            values = config.plugins_config.get(manifest.name, {})
+            settings = PlatformSettings(
+                _readonly({key: values[key] for key in manifest.settings if key in values}),
+                MappingProxyType({key: secrets[key] for key in manifest.env if key in secrets}),
+            )
+            channel = factory(settings)
+            if channel is not None and not isinstance(channel, PluginChannel):
+                raise ValueError(t(resolve_language(config.language), "plugin.platform_factory_result"))
+            return channel
+
+        self.register_channel(name, build)

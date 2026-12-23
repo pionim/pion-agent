@@ -145,11 +145,11 @@ async def test_skill_manage_updates_granted_market_skill(context, tmp_path, monk
     def fetch(home, target, *, refresh=False):
         return Checkout(target, directory, ("b" if refresh else "a") * 40)
 
-    async def approve(*args, **kwargs):
-        return True
+    async def approve(ctx, *, plan, operation):
+        return manage.SkillApproval(plan, "test-approval", "once")
 
     monkeypatch.setattr(manage, "fetch_source", fetch)
-    context.services["approvals"] = SimpleNamespace(check=approve)
+    context.services["approvals"] = SimpleNamespace(check_skill=approve)
     context.config = replace(context.config, dm_skills={"fake:c1": ("demo",)})
     assert (await call(context, "skill_manage", action="install", source=source))["commit"] == "a" * 40
     updated = content + "更新内容\n"

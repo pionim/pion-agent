@@ -204,18 +204,21 @@ def run(args, home: Home, out=sys.stdout) -> int:
     elif action == "set":
         names = list(dict.fromkeys(args.names))
     else:
-        current, _ = _effective(config, scope, channel, chat_id, role)
-        if current is None:
-            raise UserFacingError(t(lang, 'skill_grants.require_explicit'))
-        names = sorted(current.union(args.names) if action == "add" else current.difference(args.names))
+        def edit_grant(latest):
+            current, _ = _effective(latest, scope, channel, chat_id, role)
+            if current is None:
+                raise UserFacingError(t(lang, "skill_grants.require_explicit"))
+            return sorted(current.union(args.names) if action == "add" else current.difference(args.names))
+
+        names = edit_grant
 
     groups = (
         known_group_keys(config, identity.approved_groups())
         if action == "unset" and scope == "group-default" and config.has_group_defaults
         else set()
     )
+    names = set_skill_grant(home, scope, key, names)
     installed, _ = SkillLibrary(home.skills_dir, env={}, toolsets=()).scan() if names else ([], [])
-    set_skill_grant(home, scope, key, names)
     if scope == "group" and not identity.group_approved(channel, chat_id):
         print(t(lang, 'skill_grants.group_unapproved', id=key), file=out)
     if names is None:

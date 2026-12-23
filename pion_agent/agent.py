@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import mimetypes
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
 from pion_agent.compaction import (
+    SUMMARY_FAILED,
     SUMMARY_PREFIX,
     choose_cut,
     estimate_tokens,
@@ -189,6 +191,32 @@ def _model_messages(
     return messages
 
 
+@dataclass(frozen=True)
+class _SummaryInput:
+    checkpoint: Checkpoint | None
+    messages: list[dict]
+    key: bytes
+
+    @classmethod
+    def from_history(
+        cls, checkpoint: Checkpoint | None, history: list[StoredMessage], cut: int,
+        config: Config,
+    ) -> "_SummaryInput":
+        # 切点后的第一条消息用于识别恰好在切点前结束的旧轮次。
+        messages = _with_turn_boundaries([item.message for item in history[:cut + 1]])[:-1]
+        content = json.dumps(
+            [config.compression_threshold, config.compression_tail_ratio,
+             [(item.id, item.message) for item in history[:cut]], messages],
+            sort_keys=True,
+        )
+        return cls(checkpoint, messages, hashlib.sha256(content.encode()).digest())
+
+    async def summarize(self, model: ChatModel) -> str:
+        return await summarize(
+            model, self.checkpoint.summary if self.checkpoint else None, self.messages,
+        )
+
+
 @dataclass
 class _TurnSettings:
     secrets: dict[str, str] = field(repr=False)
@@ -197,6 +225,18 @@ class _TurnSettings:
     context_window: int
     idle: asyncio.Event = field(default_factory=asyncio.Event, init=False)
     _active: int = field(default=0, init=False)
+    preparation: asyncio.Task[None] | None = field(default=None, init=False)
+    prepared: dict[int, tuple[Checkpoint | None, bytes, str]] = field(
+        default_factory=dict, init=False, repr=False,
+    )
+
+    async def wait_idle(self) -> bool:
+        while True:
+            await self.idle.wait()
+            task = self.preparation
+            if task is None or task.done():
+                return True
+            await asyncio.wait({task})
 
     def __post_init__(self) -> None:
         self.idle.set()
@@ -230,6 +270,8 @@ class Agent:
         self._services = services if services is not None else {}
         self._home = home
         self._store = store
+        self._preparations: set[asyncio.Task[None]] = set()
+        self._preparation_stopped = False
         self.reconfigure(config, secrets if secrets is not None else {}, model, summarizer)
 
     def reconfigure(
@@ -245,7 +287,12 @@ class Agent:
 
     def when_models_idle(self) -> Coroutine[Any, Any, bool]:
         # 捕获当前这批客户端的空闲事件，后续重载不会改变等待对象。
-        return self._settings.idle.wait()
+        return self._settings.wait_idle()
+
+    def stop_preparing(self) -> None:
+        self._preparation_stopped = True
+        for task in self._preparations:
+            task.cancel()
 
     def _new_session(self, ctx: TurnContext) -> Session:
         config, secrets = self._config, self._settings.secrets
@@ -397,11 +444,18 @@ class Agent:
         )
         if not cut:
             return 0
-        # 检查切点后的第一条消息，识别恰好在切点前结束的旧轮次。
-        summary = await summarize(
-            settings.summarizer, checkpoint.summary if checkpoint else None,
-            _with_turn_boundaries([item.message for item in history[:cut + 1]])[:-1],
-        )
+        summary = None
+        if config.compression_enabled and config.compression_prepare:
+            prepared = settings.prepared.pop(session.id, None)
+            if prepared is not None:
+                source = _SummaryInput.from_history(checkpoint, history, cut, config)
+                if prepared[:2] == (checkpoint, source.key):
+                    summary = prepared[2]
+        if summary is None:
+            messages = _with_turn_boundaries([item.message for item in history[:cut + 1]])[:-1]
+            summary = await summarize(
+                settings.summarizer, checkpoint.summary if checkpoint else None, messages,
+            )
         if cancel is not None and cancel.is_set():
             return 0
         if self._store.latest_checkpoint(session.id) != checkpoint:
@@ -519,16 +573,74 @@ class Agent:
             self._store.append_messages(tool_ctx.session_id, batch)
         return batch
 
+    def _prepare_compression(
+        self, settings: _TurnSettings, config: Config, ctx: TurnContext,
+    ) -> None:
+        if self._preparation_stopped or settings is not self._settings:
+            return
+        if settings.preparation is not None and not settings.preparation.done():
+            return
+
+        try:
+            session = self._store.current_session(ctx.conversation_key)
+            if session is None or session.role != ctx.role.value:
+                return
+            checkpoint, history = self._context(session.id)
+            cached = settings.prepared.get(session.id)
+            # 同一检查点保留一次成功的预备，避免随预计切点前移反复请求。
+            if cached is not None and cached[0] == checkpoint:
+                return
+            messages = _model_messages(session, [item.message for item in history], checkpoint)
+            if self._estimate_context(session.id, checkpoint, history, messages) < (
+                0.9 * config.compression_threshold * settings.context_window
+            ):
+                return
+            # 用空的下一条用户消息预测切点，实际压缩时重新计算并校验。
+            predicted = [*history, StoredMessage(0, {"role": "user", "content": ""}, 0)]
+            cut = choose_cut(
+                [item.message for item in predicted],
+                tail_budget=int(config.compression_tail_ratio * settings.context_window),
+            )
+            if not cut:
+                return
+            source = _SummaryInput.from_history(checkpoint, predicted, cut, config)
+        except Exception:
+            logging.getLogger(__name__).debug("无法准备会话压缩", exc_info=True)
+            return
+
+        async def prepare() -> None:
+            try:
+                async with asyncio.timeout(30):
+                    summary = await source.summarize(settings.summarizer)
+                if summary != SUMMARY_FAILED:
+                    settings.prepared.pop(session.id, None)
+                    if len(settings.prepared) >= 32:
+                        del settings.prepared[next(iter(settings.prepared))]
+                    settings.prepared[session.id] = (checkpoint, source.key, summary)
+            except Exception:
+                logging.getLogger(__name__).debug("预备会话压缩失败", exc_info=True)
+
+        task = asyncio.create_task(prepare())
+        settings.preparation = task
+        self._preparations.add(task)
+        task.add_done_callback(self._preparations.discard)
+
     async def run_turn(
         self, ctx: TurnContext, user_text: str, sink: TurnSink, cancel: asyncio.Event,
         *, images: Sequence[Path] = (), max_iterations: int | None = None,
     ) -> TurnResult:
-        settings = self._settings
+        settings, config = self._settings, self._config
         with settings.use():
-            return await self._run_turn(
-                settings, self._config, ctx, user_text, sink, cancel,
+            result = await self._run_turn(
+                settings, config, ctx, user_text, sink, cancel,
                 images=images, max_iterations=max_iterations,
             )
+            if (
+                ctx.mode == "chat" and result.status == "ok" and not cancel.is_set()
+                and config.compression_enabled and config.compression_prepare
+            ):
+                self._prepare_compression(settings, config, ctx)
+            return result
 
     async def _run_turn(
         self, settings: _TurnSettings, config: Config, ctx: TurnContext, user_text: str, sink: TurnSink,

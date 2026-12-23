@@ -6,7 +6,9 @@ from fakes.model_server import reply, tool_calls
 from test_console_service import ESCAPED_SECRET, Events, client, console, send
 
 from pion_agent.channels.base import Button
+from pion_agent.config import update_config
 from pion_agent.console import BackendError
+from pion_agent.skillhub import Checkout, Records, manage
 
 __all__ = ["client", "console"]
 
@@ -129,3 +131,52 @@ async def test_two_subscribers_both_receive(console):
         {"event": "message", "text": "甲"}, {"event": "message", "text": "乙"},
     ]
     assert attempts == first[:1]
+
+
+async def test_console_reviews_skill_install_and_upgrade(console, client, monkeypatch, tmp_path):
+    runtime, model, gateway, _, _ = console
+    backend, events = client
+    update_config(runtime.home, "language", "en")
+    await runtime.reload()
+    skill = tmp_path / "demo"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("---\nname: demo\ndescription: Example\n---\n")
+    (skill / "guide.md").write_text("Original")
+    source = "https://example.invalid/demo.git"
+
+    def fetch(home, requested, *, refresh=False):
+        return Checkout(requested, tmp_path / requested.path, ("b" if refresh else "a") * 40)
+
+    monkeypatch.setattr(manage, "fetch_source", fetch)
+    for operation, commit, answer, result in (
+        ({"action": "install", "source": source}, "a" * 40, "once", "Approved"),
+        ({"action": "update", "name": "demo"}, "b" * 40, "deny", "Denied"),
+    ):
+        events.clear()
+        model.script(tool_calls(("skill_manage", json.dumps(operation))), reply("Done"))
+        await backend.request("send", text="Review this skill")
+        async with asyncio.timeout(3):
+            while not (cards := [event for event in events if event["event"] == "prompt"]):
+                assert not any(event["event"] == "finish" for event in events), events
+                await asyncio.sleep(0)
+        [card] = cards
+        for expected in (source, commit, "Changed files:", "guide.md", "Repository path: demo"):
+            assert expected in card["text"]
+        option = next(option for option in card["options"] if option["value"].endswith(":" + answer))
+        await backend.request("answer", message_id=card["message_id"], value=option["value"])
+        await asyncio.wait_for(gateway.wait_idle(), 3)
+        [closed] = [event for event in events if event["event"] == "prompt_closed"]
+        assert closed["message_id"] == card["message_id"]
+        [tool] = [event for event in events if event["event"] == "tool_result"]
+        approval = json.loads(tool["output"])["approval"]
+        assert approval["outcome"] == answer
+        assert result in approval["result"]
+        entry = json.loads((runtime.home.root / "approvals.log").read_text().splitlines()[-1])
+        assert (entry["id"], entry["outcome"]) == (approval["id"], answer)
+        assert approval["id"] in card["text"]
+        assert entry["skill"]["commit"] == commit
+        assert entry["skill"]["source"]["url"] == source
+        if answer == "once":
+            assert Records(runtime.home.skills_dir).get("demo").approval_id == approval["id"]
+            (skill / "guide.md").write_text("Changed")
+    assert Records(runtime.home.skills_dir).get("demo").commit == "a" * 40

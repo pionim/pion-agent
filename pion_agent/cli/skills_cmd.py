@@ -5,14 +5,16 @@ import sys
 from dataclasses import replace
 
 from pion_agent.agent import TurnContext
+from pion_agent.approval import record_cli_skill_approval
 from pion_agent.cli import prompts
 from pion_agent.config import (
     Config,
-    _read_config,
+    _config_transaction,
+    _section,
+    _skill_sources,
     load_config,
     load_secrets,
     profile_language,
-    update_config,
 )
 from pion_agent.errors import UserFacingError
 from pion_agent.gitio import redact_url
@@ -30,6 +32,8 @@ from pion_agent.skillhub import (
     remove,
     search,
 )
+from pion_agent.skillhub.manage import SkillApproval
+from pion_agent.skillhub.review import review_result, review_summary
 from pion_agent.skills import SkillLibrary
 from pion_agent.tools import build_registry
 from pion_agent.tools.registry import (
@@ -104,9 +108,9 @@ def run(args, home: Home) -> int:
 
     source = _install_source(args, home)
     plan = plan_install(home, source, name=args.name)
-    _show_plan(plan, lang)
-    if _confirm(t(lang, 'skills.confirm_install'), args.yes, lang):
-        print(t(lang, 'skills.installed', skill=apply_install(home, plan).name))
+    approval = _review(home, plan, "install", t(lang, "skills.confirm_install"), args.yes, lang)
+    if approval.outcome == "once":
+        print(t(lang, 'skills.installed', skill=apply_install(home, plan, approval=approval).name))
     return 0
 
 
@@ -143,7 +147,10 @@ def _list(home: Home) -> int:
             path = skill.directory.relative_to(library.root)
             print(redact_url(t(lang, 'skills.name_mismatch', path=path, name=skill.name)))
         if record := records.get(skill.name):
-            print(t(lang, 'skills.source', url=redact_url(record.url), commit=record.commit[:7]))
+            print(t(lang, 'skills.source', url=redact_url(record.url), commit=record.commit))
+            if record.approval_id is not None:
+                print(t(lang, "skills.review_result", result=t(lang, "skills.review_approved"),
+                        id=record.approval_id))
         if skill.missing:
             print(redact_url(t(lang, 'skills.missing', requirements=("、" if lang == "zh" else ", ").join(skill.missing))))
         for item in skill.missing:
@@ -219,17 +226,14 @@ def _search(args, home: Home) -> int:
     return int(bool(errors) and not found)
 
 
-def _show_plan(plan: Plan, lang: Lang) -> None:
-    source = plan.checkout.source
-    print(t(lang, 'skills.plan_skill', name=plan.name))
-    print(t(lang, 'skills.plan_source', url=redact_url(source.url)))
-    print(t(lang, 'skills.plan_commit', commit=plan.checkout.commit))
-    print(t(lang, 'skills.plan_files', count=len(plan.audit.files), bytes=plan.audit.total_bytes))
-    if plan.changes:
-        print(t(lang, 'skills.plan_changes', files=redact_url('、'.join(plan.changes))))
-    print(t(lang, 'skills.plan_scripts', scripts=redact_url('、'.join(plan.audit.scripts)) or t(lang, 'skills.none')))
-    for warning in plan.audit.warnings:
-        print(t(lang, 'skills.plan_warning', warning=redact_url(localize_error(lang, warning))))
+def _review(
+    home: Home, plan: Plan, operation: str, question: str, yes: bool, lang: Lang,
+) -> SkillApproval:
+    summary = review_summary(plan, operation, lang)
+    print(summary)
+    approval = record_cli_skill_approval(home, plan, operation, summary, _confirm(question, yes, lang))
+    print(review_result(approval, lang))
+    return approval
 
 
 def _update(args, home: Home) -> int:
@@ -244,9 +248,10 @@ def _update(args, home: Home) -> int:
             if args.check:
                 print(plan.name)
                 continue
-            _show_plan(plan, lang)
-            if _confirm(t(lang, 'skills.confirm_update', skill=plan.name), args.yes, lang):
-                print(t(lang, 'skills.updated', skill=apply_update(home, plan).name))
+            question = t(lang, "skills.confirm_update", skill=plan.name)
+            approval = _review(home, plan, "update", question, args.yes, lang)
+            if approval.outcome == "once":
+                print(t(lang, 'skills.updated', skill=apply_update(home, plan, approval=approval).name))
         except UserFacingError as error:
             print(redact_url(f"{name}: {localize_error(lang, error)}" if lang == "en" else f"{name}：{error}"), file=sys.stderr)
             status = 1
@@ -255,10 +260,8 @@ def _update(args, home: Home) -> int:
 
 def _sources(args, home: Home) -> int:
     lang = profile_language(home)
-    raw = _read_config(home)
-    sources = {source.name: source for source in load_config(home).skill_sources}
     if args.sources_action == "list":
-        for source in sources.values():
+        for source in load_config(home).skill_sources:
             location = redact_url(source.url)
             if source.path:
                 location += f" / {source.path}"
@@ -266,23 +269,25 @@ def _sources(args, home: Home) -> int:
                 location += f" @ {source.ref}"
             print(redact_url(f"{source.name}  {location}"))
         return 0
-    if args.sources_action == "add":
-        source = parse_target(args.target, path=args.path, ref=args.ref)
-        name = args.name if args.name is not None else source.name
-        if not name.strip() or len(name.splitlines()) != 1:
-            raise UserFacingError(t(lang, 'skills.invalid_source_name'))
-        if name in sources:
-            raise UserFacingError(t(lang, 'skills.duplicate_source', name=redact_url(name)))
-        if redact_url(source.url) != source.url:
-            raise UserFacingError(t(lang, 'skills.source_credentials'))
-        sources[name] = replace(source, name=name)
-    else:
-        if args.name not in sources:
-            raise UserFacingError(t(lang, 'skills.source_missing', name=redact_url(args.name)))
-        del sources[args.name]
-    entries = [
-        {"name": source.name, "repo": source.url, "path": source.path, "ref": source.ref}
-        for source in sources.values()
-    ]
-    update_config(home, "skills.sources", entries, expected=raw.get("skills", {}).get("sources"))
+    with _config_transaction(home) as raw:
+        sources = {source.name: source for source in _skill_sources(raw)}
+        if args.sources_action == "add":
+            source = parse_target(args.target, path=args.path, ref=args.ref)
+            name = args.name if args.name is not None else source.name
+            if not name.strip() or len(name.splitlines()) != 1:
+                raise UserFacingError(t(lang, 'skills.invalid_source_name'))
+            if name in sources:
+                raise UserFacingError(t(lang, 'skills.duplicate_source', name=redact_url(name)))
+            if redact_url(source.url) != source.url:
+                raise UserFacingError(t(lang, 'skills.source_credentials'))
+            sources[name] = replace(source, name=name)
+        else:
+            if args.name not in sources:
+                raise UserFacingError(t(lang, 'skills.source_missing', name=redact_url(args.name)))
+            del sources[args.name]
+        entries = [
+            {"name": source.name, "repo": source.url, "path": source.path, "ref": source.ref}
+            for source in sources.values()
+        ]
+        raw["skills"] = _section(raw, "skills") | {"sources": entries}
     return 0

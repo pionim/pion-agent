@@ -47,8 +47,14 @@
 | `compression.enabled` | 布尔或 on / off | true | 是否自动压缩 |
 | `compression.threshold` | 数值 0.3–0.95 | 0.75 | 触发压缩的窗口占比 |
 | `compression.tail_ratio` | 数值 0.05–0.5 | 0.2 | 压缩时保留尾部的窗口占比 |
+| `compression.prepare` | 布尔 | false | 在成功回合结束后预备下次压缩的摘要 |
 | `timezone` | IANA 时区名 | 系统时区 | 时间解释使用的时区 |
 | `language` | `en` / `zh` | 未设 | setup 向导的语言偏好，分别表示英语和中文 |
+
+启用 `compression.prepare: true` 后，交互聊天的成功回合结束时，若上下文估算达到压缩触发值的 90%，代理会尝试在后台预备一份摘要。只有预备摘要已完成，且实际切点、历史及压缩参数匹配时，才会在压缩时复用。每批模型配置最多同时运行一个预备请求，单次预备上限为 30 秒。缓存仅保存在内存中，重启或重载配置后失效，退出时会取消在途预备请求。只要同一检查点的成功摘要仍在缓存中，切点变化也不会触发重新预备。长追问或工具输出可能改变实际切点，此时使用同步压缩，先前的预备请求仍可能产生模型用量。预备失败后，后续符合条件的回合可以重试。
+
+用 `python -m pytest -qs tests/benchmark_compaction.py` 可以在本地假模型上复现等待时间对比。基准为预备请求留出完成时间，测量命中时触发压缩的下一回合耗时。
+
 ## 渠道
 | 键 | 类型 | 默认值 | 用途 |
 | --- | --- | --- | --- |
@@ -115,6 +121,7 @@
 | --- | --- | --- | --- |
 | `cron.enabled` | 布尔 | true | 网关启动时启用调度器 |
 | `cron.tick_seconds` | 正整数 | 30 | 定时任务扫描间隔 |
+| `cron.stagger_seconds` | 非负整数 | 0 | 重复任务的最大错峰秒数，设为 0 关闭 |
 | `cron.max_parallel` | 正整数 | 3 | 定时任务并行上限 |
 | `cron.max_jobs` | 正整数 | 200 | 定时任务数上限 |
 | `delegation.max_concurrent` | 正整数 | 3 | 每批子代理并行上限 |
@@ -177,7 +184,7 @@ groups: {'pion:example-group': {toolsets: [web, skills], skills: [sample-skill]}
 dms: {'pion:example-dm': {skills: ['*']}}
 approvals: {mode: 'off', timeout_seconds: 120, always_allow: [example-rule]}
 memory: {memory_char_limit: 3000, user_char_limit: 1600}
-compression: {enabled: false, threshold: 0.8, tail_ratio: 0.25}
+compression: {enabled: false, threshold: 0.8, tail_ratio: 0.25, prepare: true}
 timezone: Asia/Shanghai
 language: zh
 channels:
@@ -191,7 +198,7 @@ media: {max_inbound_bytes: 1048576}
 image: {size: 512x512, timeout: 60}
 voice: {speech_voice: nova, speech_format: wav, auto_reply: voice, max_speech_chars: 1000, language: zh, timeout: 60}
 browser: {headless: false, idle_timeout: 120, max_contexts: 1, persist_login: true, navigation_timeout: 15, executable_path: './chromium'}
-cron: {enabled: false, tick_seconds: 60, max_parallel: 1, max_jobs: 20}
+cron: {enabled: false, tick_seconds: 60, stagger_seconds: 45, max_parallel: 1, max_jobs: 20}
 delegation: {max_concurrent: 2, max_iterations: 20, timeout: 120}
 code_execution: {timeout: 60, max_tool_calls: 10, max_output_chars: 10000}
 hooks: {timeout: 2.0}

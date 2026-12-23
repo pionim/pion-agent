@@ -1,7 +1,11 @@
 import asyncio
 import socket
+import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -13,11 +17,13 @@ from fakes.telegram_server import FakeTelegram
 from test_e2e_telegram_feishu import configure_feishu, configure_telegram
 from test_run import configure_model, configure_pion, running, wait_until
 
+from pion_agent import store as store_module
 from pion_agent.cli.doctor_cmd import run_doctor
 from pion_agent.cli.main import build_runtime, main
 from pion_agent.config import update_config
 from pion_agent.identity import Identity
 from pion_agent.paths import resolve_home
+from pion_agent.store import SearchScope, Store
 
 
 async def diagnose(home, *, owner=False):
@@ -857,3 +863,100 @@ def test_pip_diagnostics_silent_when_fine_or_not_checkout(tmp_path):
 
     assert doctor_cmd._pip_diagnostics(root=tmp_path, has_pip=True) == []
     assert doctor_cmd._pip_diagnostics(root=None, has_pip=False) == []
+
+
+@pytest.mark.parametrize("damage", [
+    "DELETE FROM messages_fts",
+    "UPDATE messages_fts SET text = 'different'",
+    "INSERT INTO messages_fts(rowid, text) VALUES (99, 'orphan')",
+    "DELETE FROM messages_fts_data WHERE id > 10",
+    "DROP TABLE messages_fts",
+    "DELETE FROM messages_fts_config",
+    "DROP TABLE messages_fts_config",
+    "DROP TABLE messages_fts_content",
+])
+def test_doctor_checks_and_rebuilds_search_index(home, capsys, monkeypatch, damage):
+    monkeypatch.setenv("PION_AGENT_HOME", str(home.root))
+    update_config(home, "language", "en")
+    with closing(Store(home.state_db)) as store:
+        session = store.new_session("local:owner", "")
+        message = {"role": "user", "content": [{"type": "text", "text": "searchable message"}]}
+        store.append(session.id, message)
+        store.append(session.id, {"role": "tool", "content": "hidden result"})
+    with closing(sqlite3.connect(home.state_db)) as db, db:
+        original = db.execute("SELECT * FROM messages ORDER BY id").fetchall()
+        db.execute(damage)
+
+    args = ["--profile", "default", "doctor"]
+    main(args)
+    assert "Search index is inconsistent or damaged" in capsys.readouterr().out
+    for _ in range(2):
+        main([*args, "--rebuild-search-index"])
+        assert "Search index rebuilt" in capsys.readouterr().out
+    main(args)
+    assert "Search index is healthy" in capsys.readouterr().out
+
+    with closing(sqlite3.connect(home.state_db)) as db:
+        assert db.execute("SELECT * FROM messages ORDER BY id").fetchall() == original
+    with closing(Store(home.state_db)) as store:
+        assert len(store.search_messages("searchable", SearchScope(role="owner"))) == 1
+        assert not store.search_messages("searchable", SearchScope(role="restricted"))
+        assert not store.search_messages("searchable", SearchScope(conversation_key="other"))
+        assert not store.search_messages("hidden", SearchScope())
+
+
+def test_search_index_rebuild_rolls_back_on_failure(home, monkeypatch):
+    with closing(Store(home.state_db)) as store:
+        session = store.new_session("local:owner", "")
+        store.append(session.id, {"role": "user", "content": "searchable message"})
+
+    def fail_extraction(message):
+        raise RuntimeError("injected rebuild failure")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(store_module, "_indexed_text", fail_extraction)
+        with pytest.raises(sqlite3.OperationalError, match="user-defined function"):
+            store_module.maintain_search_index(home.state_db, rebuild=True)
+
+    assert store_module.maintain_search_index(home.state_db)
+    assert store_module.maintain_search_index(home.state_db, rebuild=True)
+
+def test_search_index_check_allows_concurrent_append(home, monkeypatch):
+    with closing(Store(home.state_db)) as writer:
+        session = writer.new_session("local:owner", "")
+        message = {"role": "user", "content": "first searchable message"}
+        writer.append(session.id, message)
+        checking = Event()
+        resume = Event()
+        indexed_text = store_module._indexed_text
+
+        def pause_extraction(message):
+            checking.set()
+            if not resume.wait(timeout=10):
+                raise TimeoutError("index check did not resume")
+            return indexed_text(message)
+
+        with monkeypatch.context() as patcher, ThreadPoolExecutor() as executor:
+            patcher.setattr(store_module, "_indexed_text", pause_extraction)
+            future = executor.submit(store_module.maintain_search_index, home.state_db)
+            try:
+                assert checking.wait(timeout=5)
+                # Only pause extraction in the checker.
+                patcher.setattr(store_module, "_indexed_text", indexed_text)
+                writer._db.execute("PRAGMA busy_timeout = 50")
+                writer.append(session.id, {"role": "user", "content": "second searchable message"})
+            finally:
+                resume.set()
+            assert future.result()
+        assert store_module.maintain_search_index(home.state_db)
+
+def test_search_index_checks_corrupt_pages_with_older_sqlite(home, monkeypatch):
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 43, 0))
+    with closing(Store(home.state_db)) as store:
+        session = store.new_session("local:owner", "")
+        store.append(session.id, {"role": "user", "content": "searchable message"})
+    assert store_module.maintain_search_index(home.state_db)
+
+    with closing(sqlite3.connect(home.state_db)) as db, db:
+        db.execute("DELETE FROM messages_fts_data WHERE id > 10")
+    assert store_module.maintain_search_index(home.state_db) is False

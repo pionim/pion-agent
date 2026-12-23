@@ -5,10 +5,18 @@ import json
 import shutil
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pion_agent.agent import TurnContext
+from pion_agent.channels.base import InboundMessage, Interaction
+from pion_agent.channels.delivery import (
+    DeliveryPart,
+    DeliveryReceipt,
+    PluginChannel,
+    deliver_parts,
+)
 from pion_agent.channels.registry import _for_config
 from pion_agent.config import Config
 from pion_agent.errors import UserFacingError
@@ -38,12 +46,45 @@ def _restrict_copy(path: Path) -> None:
 
 
 @dataclass
+class PlatformFixture:
+    channel: PluginChannel
+    messages: list[InboundMessage] = field(default_factory=list)
+    interactions: list[Interaction] = field(default_factory=list)
+
+    async def on_message(self, message: InboundMessage) -> None:
+        if not isinstance(message, InboundMessage) or message.channel != self.channel.name:
+            raise ValueError("入站消息必须属于测试渠道")
+        self.messages.append(message)
+
+    async def on_interaction(self, interaction: Interaction) -> None:
+        if not isinstance(interaction, Interaction) or interaction.channel != self.channel.name:
+            raise ValueError("交互事件必须属于测试渠道")
+        self.interactions.append(interaction)
+
+    async def deliver(self, chat_id: str, parts: tuple[DeliveryPart, ...]) -> DeliveryReceipt:
+        return await deliver_parts(self.channel, chat_id, parts)
+
+
+@dataclass
 class PluginHarness:
     tools: dict[str, Tool]
     commands: dict[str, object]
     hooks: dict[str, list]
     channels: dict[str, object]
     data_dir: Path
+
+    @asynccontextmanager
+    async def platform(self, name: str):
+        """启动平台并收集入站事件，退出时停止平台。"""
+        channel = self.channels[name](self._home, self._config, self._secrets)
+        if not isinstance(channel, PluginChannel) or channel.name != name:
+            raise ValueError("平台工厂未返回同名 PluginChannel")
+        fixture = PlatformFixture(channel)
+        try:
+            await channel.start(fixture)
+            yield fixture
+        finally:
+            await channel.stop()
 
     async def call_tool(self, name: str, args: dict, *, role: Role = "owner") -> str:
         self.tools[name]

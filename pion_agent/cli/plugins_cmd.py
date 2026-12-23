@@ -1,6 +1,12 @@
 import sys
 
-from pion_agent.config import Config, load_env_file, update_config
+from pion_agent.config import (
+    Config,
+    _config_transaction,
+    _parse_config,
+    _section,
+    load_env_file,
+)
 from pion_agent.i18n import Lang, resolve_language, t
 from pion_agent.paths import Home
 from pion_agent.plugins.discovery import Found, discover
@@ -66,18 +72,22 @@ def _info(item: Found, manifest: Manifest, home: Home, config: Config, out) -> N
     print("plugins.config", t(lang, 'plugins.configured') if item.name in config.plugins_config else t(lang, 'plugins.unconfigured'), file=out)
 
 
-def _write_enabled(home: Home, config: Config, names: list[str]) -> None:
-    expected = config.raw.get("plugins", {}).get("enabled")
-    update_config(home, "plugins.enabled", names, expected=expected)
+def _change_enabled(home: Home, name: str, *, enable: bool) -> bool:
+    with _config_transaction(home) as raw:
+        current = _parse_config(home, raw).plugins_enabled
+        if (name in current) == enable:
+            return False
+        names = [*current, name] if enable else [item for item in current if item != name]
+        raw["plugins"] = _section(raw, "plugins") | {"enabled": names}
+        return True
 
 
 def run(args, home, config, out=sys.stdout) -> int:
     lang = resolve_language(config.language)
     if args.action == "disable":
-        if args.name not in config.plugins_enabled:
+        if not _change_enabled(home, args.name, enable=False):
             print(t(lang, 'plugins.not_enabled', name=_display(args.name)), file=out)
             return 0
-        _write_enabled(home, config, [name for name in config.plugins_enabled if name != args.name])
         print(t(lang, 'plugins.deactivated', name=_display(args.name), restart=t(lang, "plugins.restart")), file=out)
         return 0
 
@@ -98,11 +108,10 @@ def run(args, home, config, out=sys.stdout) -> int:
     if args.action == "info":
         _info(item, item.manifest, home, config, out)
         return 0
-    if item.name in config.plugins_enabled:
+    if not _change_enabled(home, item.name, enable=True):
         print(t(lang, 'plugins.already_enabled', name=item.name), file=out)
         return 0
 
-    _write_enabled(home, config, [*config.plugins_enabled, item.name])
     print(t(lang, 'plugins.activated', name=item.name), file=out)
     _declarations(item.manifest, out, lang)
     print(t(lang, "plugins.warning"), t(lang, "plugins.restart"), sep="\n", file=out)

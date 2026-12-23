@@ -72,7 +72,7 @@ async def rig(home):
         try:
             yield SimpleNamespace(
                 runtime=runtime, gateway=gateway, channel=channel, jobs=jobs, scheduler=scheduler,
-                create=create, tick=tick, now=now, model=model, console=console,
+                create=create, tick=tick, now=now, model=model, console=console, cron_dir=home.cron_dir,
             )
         finally:
             await scheduler.stop()
@@ -658,3 +658,109 @@ async def test_run_record_redacts_failure_note(rig, monkeypatch, in_env):
     run, = rig.jobs.runs(job.id)
     assert run.status == "error"
     assert run.detail == "2026 年 ***"
+
+
+@pytest.mark.parametrize("schedule", ["* * * * *", "every 1m"])
+async def test_stagger_survives_scheduler_restart(rig, schedule):
+    from pion_agent.cron.scheduler import Scheduler
+
+    rig.runtime.config = replace(rig.runtime.config, cron_stagger_seconds=300)
+    job = rig.create(schedule)
+    rig.now[0] = job.next_run_at
+    await rig.tick()
+    assert rig.jobs.runs(job.id) == []
+    assert rig.jobs.get(job.id).next_run_at == job.next_run_at
+
+    # Scan one second at a time to observe the claim threshold.
+    rig.model.script(reply("完成"))
+    for seconds in range(1, 61):
+        rig.now[0] = job.next_run_at + timedelta(seconds=seconds)
+        await rig.tick()
+        if rig.jobs.runs(job.id):
+            break
+    run, = rig.jobs.runs(job.id)
+    assert run.scheduled_at == job.next_run_at
+    assert timedelta(0) < run.started_at - run.scheduled_at < timedelta(seconds=60)
+    assert not run.catch_up
+
+    rig.jobs.update(job.id, next_run_at=job.next_run_at)
+    restarted = Scheduler(
+        rig.runtime, rig.gateway, JobStore(rig.cron_dir), clock=lambda: rig.now[0],
+    )
+    rig.model.script(reply("完成"))
+    rig.now[0] = run.started_at - timedelta(seconds=1)
+    await restarted.tick()
+    assert len(rig.jobs.runs(job.id)) == 1
+    rig.now[0] = run.started_at
+    await restarted.tick()
+    await restarted.wait_idle()
+    assert len(rig.jobs.runs(job.id)) == 2
+
+
+@pytest.mark.parametrize("slow", [False, True])
+async def test_stagger_catch_up_waits_for_newest_slot(rig, slow):
+    rig.runtime.config = replace(rig.runtime.config, cron_stagger_seconds=59)
+    job = rig.create()
+    release = asyncio.Event()
+
+    async def respond(request, payload):
+        if slow:
+            await release.wait()
+        return await reply("Done")(request, payload)
+
+    rig.model.script(respond)
+    pending = job.next_run_at + timedelta(days=1)
+    rig.now[0] = pending
+    await rig.tick(idle=False)
+    before_deadline = rig.jobs.runs(job.id)
+    next_before_deadline = rig.jobs.get(job.id).next_run_at
+
+    rig.now[0] += timedelta(seconds=59)
+    await rig.tick(idle=not slow)
+    if slow:
+        await until(lambda: len(rig.model.requests) == 1)
+        await rig.tick(idle=False)
+        release.set()
+        await rig.scheduler.wait_idle()
+    assert before_deadline == []
+    assert next_before_deadline == job.next_run_at
+    run, = rig.jobs.runs(job.id)
+    assert run.catch_up and run.scheduled_at == pending and run.status == "ok"
+    assert rig.jobs.get(job.id).next_run_at == pending + timedelta(days=1)
+
+
+@pytest.mark.parametrize(("schedule", "delay"), [("* * * * *", 59), ("0 9 * * *", 180)])
+async def test_stagger_limit_uses_slot_spacing(rig, monkeypatch, schedule, delay):
+    from pion_agent.cron import scheduler
+
+    monkeypatch.setattr(scheduler, "_stagger", lambda job, slot, limit: timedelta(seconds=limit))
+    rig.runtime.config = replace(
+        rig.runtime.config, cron_tick_seconds=90, cron_stagger_seconds=300,
+    )
+    job = rig.create(schedule)
+    rig.model.script(reply("Done"))
+    rig.now[0] = job.next_run_at + timedelta(seconds=delay - 1)
+    await rig.tick()
+    assert rig.jobs.runs(job.id) == []
+    rig.now[0] += timedelta(seconds=1)
+    await rig.tick()
+    run, = rig.jobs.runs(job.id)
+    assert run.scheduled_at == job.next_run_at
+
+
+async def test_stagger_allows_once_and_manual_at_nominal_time(rig):
+    rig.runtime.config = replace(rig.runtime.config, cron_stagger_seconds=30)
+    once = rig.create("1m")
+    repeating = rig.create("* * * * *")
+    rig.jobs.update(repeating.id, run_now=True)
+    rig.model.script(reply("完成"), reply("立即"), reply("错峰"))
+    await rig.tick(minutes=1)
+    assert rig.jobs.get(once.id).state == "completed"
+    assert rig.jobs.get(repeating.id).next_run_at == repeating.next_run_at
+    assert not rig.jobs.get(repeating.id).run_now
+    manual, = rig.jobs.runs(repeating.id)
+    assert manual.started_at == rig.now[0] and not manual.catch_up
+
+    rig.now[0] += timedelta(seconds=30)
+    await rig.tick()
+    assert len(rig.jobs.runs(repeating.id)) == 2

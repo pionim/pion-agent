@@ -252,7 +252,7 @@ with OpenAI(base_url="http://127.0.0.1:8642/v1", api_key=os.environ["PION_AGENT_
 | `pion-agent profile list` / `create` / `clone` / `show` / `delete` | 查看和管理独立的 profile |
 | `pion-agent update` / `update --check` / `update --rollback` | 应用、检查或回退 Git 安装的程序更新 |
 | `pion-agent --profile <名字> service install\|uninstall\|status\|start\|stop\|restart` | 管理指定 profile 的用户级后台服务 |
-| `pion-agent doctor [--check-update]` | 诊断配置和运行状态，可显式检查程序更新 |
+| `pion-agent doctor [--check-update] [--rebuild-search-index]` | 诊断配置、运行状态和会话全文索引 |
 
 模型和工具集命令保存配置后会通知运行中的网关，成功后对后续轮次生效。热加载失败时，CLI 给出原因，网关维持原运行配置，磁盘上保留已保存的配置。配对、主人身份与密钥吊销即时生效。渠道配置、入口启用状态和监听端口的修改需重启网关。
 
@@ -290,6 +290,8 @@ channels:
 
 运行 `pion-agent doctor`，查看主目录、配置、模型连通性、启用的渠道、主人状态、工具可用性、护栏模式、OpenAI 兼容入口配置、定时任务、插件加载与钩子故障、MCP 连通性和网关运行状态。
 诊断也显示技能市场安装数量、各 profile 的运行状态和重复监听端口、当前 profile 的后台服务状态及程序版本。加 `--check-update` 检查可用的程序更新。
+
+普通 `pion-agent doctor` 通过只读快照检查全文索引，会话写入可继续进行。运行 `pion-agent doctor --rebuild-search-index` 可从当前 profile 的原始消息重建全文索引。重建在单个事务中完成，保留原始消息，期间会占用会话数据库的写锁，并发写入可能等待或超时。重建中断后可重新运行同一命令。
 
 如果所有对外渠道（含 OpenAI 兼容入口）均启动失败，`pion-agent run` 会以非零状态退出并提示运行 `pion-agent doctor`。如果部分渠道启动成功，网关会继续运行并另行列出失败的渠道及原因。
 
@@ -488,8 +490,11 @@ pion-agent cron run <ID>             # 标记立即运行，启用的任务在�
 | `timezone` | 系统本地时区 | 使用 IANA 时区名，例如 `Asia/Shanghai`。 |
 | `cron.enabled` | `true` | 启用网关调度器。 |
 | `cron.tick_seconds` | `30` | 调度节拍的间隔秒数。 |
+| `cron.stagger_seconds` | `0` | 重复任务的最大错峰秒数，设为正整数开启，适用于固定间隔和 cron 表达式。 |
 | `cron.max_parallel` | `3` | 同时运行的任务上限。 |
 | `cron.max_jobs` | `200` | 未完成的任务总数上限。 |
+
+启用后，调度器按任务 ID 和名义时间槽计算可在重启后复现的延迟。延迟最多为两个调度节拍，并且必须短于本次与下次名义时间槽之间的实际间隔。例如，每分钟任务最多延迟 59 秒，而每天运行的任务可使用完整的两个调度节拍。任务在延迟到期后的扫描节拍领取，下一次运行时间和运行记录仍使用名义时间槽。单次任务和手动触发可在正常扫描节拍领取。
 
 ## 子代理委派
 

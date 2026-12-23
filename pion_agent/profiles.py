@@ -7,9 +7,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
-
-from pion_agent.config import _read_config, _section, _write_text
+from pion_agent.config import _config_transaction, _read_config, _section
 from pion_agent.errors import UserFacingError
 from pion_agent.lock import GatewayLock, gateway_pid
 from pion_agent.paths import DEFAULT_PROFILE, Home, _mkdir_private, resolve_home
@@ -144,13 +142,12 @@ def _copy_entry(source_fd: int, name: str, target: Path, *, skills: bool = False
 def _disable_channels(home: Home) -> None:
     if not home.config_file.is_file():
         return
-    raw = _read_config(home)
-    channels = _section(raw, "channels").copy()
-    for name in _BUILT_IN_CHANNELS:
-        channels[name] = _section(channels, name, "channels.") | {"enabled": False}
-    raw["channels"] = channels
-    raw.pop("home_chat", None)
-    _write_text(home, home.config_file, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
+    with _config_transaction(home) as raw:
+        channels = _section(raw, "channels").copy()
+        for name in _BUILT_IN_CHANNELS:
+            channels[name] = _section(channels, name, "channels.") | {"enabled": False}
+        raw["channels"] = channels
+        raw.pop("home_chat", None)
 
 
 def clone_profile(source: str, target: str, *, with_memory: bool = False, env=None) -> tuple[Home, list[str]]:

@@ -33,6 +33,7 @@ class Manifest:
     channels: tuple[str, ...]
     hooks: tuple[str, ...]
     env: tuple[str, ...]
+    settings: tuple[str, ...] = ()
 
 
 def _read_manifest(path: Path):
@@ -113,7 +114,7 @@ def _directory_entry(directory: Path, data: dict) -> str:
 
 def _load_manifest(path: Path, reserved: dict[str, set[str]], *, package: bool = False) -> Manifest:
     data = _mapping(_read_manifest(path), "plugin.yaml", {
-        "name", "version", "description", "api_version", "entry", "provides", "requires",
+        "name", "version", "description", "api_version", "entry", "provides", "requires", "settings",
     })
     name = _string(data, "name")
     if _NAME.fullmatch(name) is None:
@@ -137,6 +138,7 @@ def _load_manifest(path: Path, reserved: dict[str, set[str]], *, package: bool =
         _names(provides, "provides.channels", _CHANNEL, reserved=reserved["channels"]),
         _names(provides, "provides.hooks", _SYMBOL, allowed=_HOOKS),
         _names(requires, "requires.env", _ENV),
+        _names(data, "settings", _SYMBOL),
     )
 
 

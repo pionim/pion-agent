@@ -1,13 +1,17 @@
+import logging
 import stat
 from functools import partial
 
+from pion_agent.channels.delivery import DeliveryPart, PluginChannel
 from pion_agent.gateway import Gateway
 from pion_agent.grants import skill_grant
+from pion_agent.i18n import resolve_language, t
 from pion_agent.tools.files import SKILL_PATH_ERROR, resolve_protected_path
 from pion_agent.tools.registry import Tool, ToolContext
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _MAX_BYTES = 50 * 1024 * 1024
+_logger = logging.getLogger(__name__)
 
 
 async def _send_message(args: dict, ctx: ToolContext) -> dict:
@@ -37,6 +41,7 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
             send_text = partial(Gateway.send_text, gateway)
         if not await send_text(ctx.turn.channel, chat_id, text):
             return {"error": "消息已被钩子丢弃。"}
+    pending = []
     for index, raw_path in enumerate(files):
         try:
             path, risk = resolve_protected_path(raw_path, ctx, grant)
@@ -49,18 +54,37 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
             elif metadata.st_size > _MAX_BYTES:
                 error = "文件太大（上限 50 MB）"
             else:
-                method = channel.send_image if path.suffix.lower() in _IMAGE_EXTENSIONS else (
-                    channel.send_file
-                )
-                await method(chat_id, path, (text or None) if index == 0 else None)
+                kind = "image" if path.suffix.lower() in _IMAGE_EXTENSIONS else "file"
+                caption = (text or None) if index == 0 else None
+                if isinstance(channel, PluginChannel):
+                    pending.append((index, DeliveryPart(kind, path=path, caption=caption)))
+                    continue
+                method = channel.send_image if kind == "image" else channel.send_file
+                await method(chat_id, path, caption)
                 sent.append(raw_path)
                 continue
         except FileNotFoundError:
             error = "文件不存在。"
         except Exception:  # noqa: BLE001 — 单项发送失败时继续处理后续文件。
             error = "无法读取或发送文件。"
-        errors.append({"path": raw_path, "error": error})
-    return {"sent": sent, "errors": errors}
+        errors.append((index, error))
+    if pending:
+        parts = tuple(part for _, part in pending)
+        try:
+            receipt = await Gateway.deliver(gateway, ctx.turn.channel, chat_id, parts)
+            delivered = receipt.delivered
+        except Exception as error:  # noqa: BLE001 — 渠道异常可能含敏感信息。
+            _logger.warning("插件渠道 %s 批次投递异常（%s），%d 项状态未知。",
+                            channel.name, type(error).__name__, len(parts))
+            delivered = (False,) * len(parts)
+        for (index, _), success in zip(pending, delivered, strict=True):
+            if success:
+                sent.append(files[index])
+            else:
+                errors.append((index, t(resolve_language(ctx.config.language), "channel.delivery_unconfirmed")))
+    return {"sent": sent, "errors": [
+        {"path": files[index], "error": error} for index, error in sorted(errors)
+    ]}
 
 
 TOOLS: list[Tool] = [

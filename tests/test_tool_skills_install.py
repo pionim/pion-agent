@@ -63,10 +63,16 @@ async def test_install_asks_approval_then_installs(scenario):
     result = await install(ctx)
     [(prompt, _, before)] = prompts.calls
     assert before == []
-    for expected in ("demo", "https://***@example.invalid/demo.git", "aaaaaaa", "脚本 1", "sudo"):
+    for expected in ("demo", "https://***@example.invalid/demo.git", "a" * 40, "文件变化", "脚本 1", "sudo"):
         assert expected in prompt
     assert "password" not in prompt + str(result)
     assert "password" not in (ctx.home.root / "approvals.log").read_text()
+    [entry] = map(json.loads, (ctx.home.root / "approvals.log").read_text().splitlines())
+    assert entry["skill"]["changes"] == ["SKILL.md", "run.sh"]
+    assert entry["skill"]["commit"] == "a" * 40
+    assert entry["skill"]["source"]["path"] == "demo"
+    assert result.pop("approval")["id"] == entry["id"]
+    assert Records(ctx.home.skills_dir).get("demo").approval_id == entry["id"]
     assert result == {
         "name": "demo", "path": str(ctx.home.skills_dir / "demo"), "commit": "a" * 40,
         "scripts": ["run.sh"], "warnings": ["run.sh 包含 sudo 命令。"],
@@ -199,3 +205,19 @@ def test_terminal_pion_agent_update_is_self_modify(home):
 
 def test_terminal_pion_agent_service_install_is_self_modify(home):
     assert detect("pion-agent service install", home=home) == SELF_MODIFY
+
+
+async def test_large_approval_tool_result_is_valid_json(scenario):
+    ctx, _, skill = scenario
+    for index in range(300):
+        (skill / (f"{index:03d}-" + "x" * 235 + ".sh")).write_text("sudo echo hello")
+
+    result = await install(ctx)
+    assert result["commit"] == "a" * 40
+    assert result["approval"]["changes_count"] == 302
+    assert len(result["approval"]["changes"]) < 302
+    assert result["scripts_count"] == result["warnings_count"] == 301
+    assert len(result["scripts"]) < 301
+    assert len(result["warnings"]) < 301
+    [entry] = map(json.loads, (ctx.home.root / "approvals.log").read_text().splitlines())
+    assert len(entry["skill"]["changes"]) == 302

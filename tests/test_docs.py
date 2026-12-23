@@ -352,6 +352,12 @@ def test_config_tables_match_example():
     )
 
 
+def test_prepared_compression_description_is_outside_the_table():
+    source = (DOCS / "config.md").read_text()
+    table, separator, _ = source.partition("\n启用 `compression.prepare: true`")
+    assert separator and table.endswith("\n")
+
+
 def test_env_names_are_real():
     source = (DOCS / "config.md").read_text()
     section = re.search(r"^## 密钥[ \t]*\n(.*?)(?=^#{1,2} |\Z)", source, re.MULTILINE | re.DOTALL)

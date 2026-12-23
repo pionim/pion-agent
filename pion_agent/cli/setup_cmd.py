@@ -25,6 +25,7 @@ from pion_agent.config import (
     ProviderConfig,
     ResolvedModel,
     load_config,
+    modify_config,
     set_secret,
     update_config,
 )
@@ -149,7 +150,7 @@ def _choose_context_window(
 
 async def _setup_model(
     runtime: "Runtime", io: SetupIO, lang: Lang,
-) -> tuple[ResolvedModel, dict] | None:
+) -> ResolvedModel | None:
     config = runtime.config
     current = config.chat
     current_provider = config.providers.get(current.provider) if current else None
@@ -195,20 +196,25 @@ async def _setup_model(
         if not io.confirm(t(lang, "setup.save_anyway"), default=False):
             return None
 
-    providers = config.raw.get("providers", {}).copy()
-    provider = providers.get(name, {}).copy()
-    model_settings = provider.get("models", {}).copy()
-    settings = (model_settings.get(model_name) or {}).copy()
-    settings["context_window"] = context_window
-    model_settings[model_name] = settings
-    provider.update(base_url=base_url, api_key_env=key_name, models=model_settings)
-    providers[name] = provider
-    return resolved, providers
+    return resolved
 
 
-def _save_model(runtime: "Runtime", model: ResolvedModel, providers: dict) -> None:
+def _save_model(runtime: "Runtime", model: ResolvedModel) -> None:
+    name = model.provider.name
+
+    def save_provider(current):
+        providers = dict(current or {})
+        provider = dict(providers.get(name, {}))
+        models = dict(provider.get("models", {}))
+        settings = dict(models.get(model.model) or {})
+        settings["context_window"] = model.info.context_window
+        models[model.model] = settings
+        provider.update(base_url=model.provider.base_url, api_key_env=model.provider.api_key_env, models=models)
+        providers[name] = provider
+        return providers
+
     set_secret(runtime.home, model.provider.api_key_env, model.api_key)
-    update_config(runtime.home, "providers", providers)
+    modify_config(runtime.home, "providers", save_provider)
     update_config(runtime.home, "models.chat", {
         "provider": model.provider.name, "model": model.model,
     })
@@ -351,9 +357,12 @@ async def _setup_transcription(runtime: "Runtime", io: SetupIO, lang: Lang) -> N
     except MediaError as error:
         io.say(t(lang, "setup.transcribe_failed", reason=localize_error(lang, error)))
         return
-    update_config(runtime.home, "models.transcription",
-                  {"provider": LOCAL_TRANSCRIPTION_PROVIDER, "model": "small"})
-    io.say(t(lang, "setup.transcribe_enabled"))
+    default = {"provider": LOCAL_TRANSCRIPTION_PROVIDER, "model": "small"}
+    saved = modify_config(
+        runtime.home, "models.transcription", lambda current: default if current is None else current,
+    )
+    if saved is default:
+        io.say(t(lang, "setup.transcribe_enabled"))
 
 
 def _setup_api(runtime: "Runtime", io: SetupIO, lang: Lang) -> None:
@@ -367,9 +376,8 @@ def _setup_api(runtime: "Runtime", io: SetupIO, lang: Lang) -> None:
     except ValueError:
         raise UserFacingError(t(lang, "setup.api_invalid_port")) from None
 
-    settings = runtime.config.raw.get("channels", {}).get("api") or {}
-    update_config(runtime.home, "channels.api", {
-        **settings, "enabled": True, "host": ApiChannelConfig().host, "port": port,
+    modify_config(runtime.home, "channels.api", lambda settings: {
+        **(settings or {}), "enabled": True, "host": ApiChannelConfig().host, "port": port,
     })
     io.say(t(lang, "setup.api_key_hint"))
 
@@ -429,7 +437,7 @@ async def run_setup(
             return 0
 
     if model is not None:
-        _save_model(runtime, *model)
+        _save_model(runtime, model)
     if choice == "pion":
         await _setup_pion(runtime, io, lang)
     await _setup_transcription(runtime, io, lang)

@@ -96,6 +96,25 @@ async def test_setup_writes_provider_model_and_secret(home, model):
     assert model.requests[0]["messages"] == [{"role": "user", "content": "你好"}]
 
 
+async def test_setup_merges_provider_settings_written_during_setup(home, model, monkeypatch):
+    model.script(reply("你好"))
+    io = ScriptedIO(*answers(model), "skip", "")
+    select = io.select
+
+    def select_and_update(prompt, options, *, default=None):
+        if "skip" in dict(options):
+            update_config(home, "providers.other", {"base_url": "http://localhost", "api_key_env": "OTHER"})
+            update_config(home, "providers.test-provider.models.test-model.vision", True)
+        return select(prompt, options, default=default)
+
+    monkeypatch.setattr(io, "select", select_and_update)
+    await setup(home, io)
+    config = load_config(home)
+    assert set(config.providers) == {"test-provider", "other"}
+    assert config.providers["test-provider"].models["test-model"].vision
+    assert config.providers["test-provider"].models["test-model"].context_window == 4096
+
+
 @pytest.mark.parametrize(("save", "status", "message"), [("y", 401, "密钥"), ("", 503, "HTTP 503")])
 async def test_setup_verifies_model_and_can_save_anyway(home, model, save, status, message):
     model.script(http_error(status))

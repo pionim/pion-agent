@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 
 import pytest
@@ -9,7 +10,7 @@ from fakes.model_server import (
     reply,
     tool_calls,
 )
-from test_agent import CTX, history, turn
+from test_agent import CTX, RecordingSink, history, turn
 from test_compaction import summary_service
 
 from pion_agent.agent import Agent
@@ -272,3 +273,110 @@ models:
             await runtime.aclose()
             runtime.store.close()
         assert len(closed) == 2 and runtime.model in closed
+
+
+@pytest.mark.parametrize("prepared_fails", [False, True])
+async def test_prepared_compression_reuses_only_successful_summary(setup, prepared_fails):
+    server, summaries, store, make_agent = setup
+    server.script(answer("答", usage=1495), reply("继续"))
+    summaries.script(http_error(400) if prepared_fails else reply("预备摘要"), reply("同步摘要"))
+    agent = make_agent(compression_prepare=True)
+
+    await turn(agent, "短问题")
+    await agent.when_models_idle()
+    assert len(summaries.requests) == 1
+    assert checkpoint(store) is None
+
+    assert (await turn(agent, "短追问"))[0].status == "ok"
+    assert checkpoint(store).summary == ("同步摘要" if prepared_fails else "预备摘要")
+    assert len(summaries.requests) == 1 + prepared_fails
+
+
+async def test_prepared_compression_falls_back_when_cut_changes(setup):
+    server, summaries, store, make_agent = setup
+    server.script(answer("答", usage=1495), reply("继续"))
+    summaries.script(reply("预备摘要"), reply("同步摘要"))
+    agent = make_agent(compression_prepare=True)
+
+    await turn(agent, "短问题")
+    await agent.when_models_idle()
+    assert (await turn(agent, "长追问" * 400))[0].status == "ok"
+    assert checkpoint(store).summary == "同步摘要"
+    assert len(summaries.requests) == 2
+
+async def test_pending_preparation_does_not_delay_compaction(setup):
+    server, summaries, store, make_agent = setup
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def blocked_summary(request, payload):
+        started.set()
+        await release.wait()
+        return await reply("迟到的摘要")(request, payload)
+
+    server.script(answer("答", usage=1495), reply("继续"))
+    summaries.script(blocked_summary, reply("同步摘要"))
+    agent = make_agent(compression_prepare=True)
+
+    try:
+        await turn(agent, "短问题")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        result, _ = await asyncio.wait_for(turn(agent, "短追问"), timeout=5)
+        assert result.status == "ok"
+        assert checkpoint(store).summary == "同步摘要"
+    finally:
+        release.set()
+        await agent.when_models_idle()
+
+
+@pytest.mark.parametrize("mode", ["cron", "delegate", "kanban"])
+async def test_prepared_compression_skips_noninteractive_turns(setup, mode):
+    server, summaries, _, make_agent = setup
+    server.script(answer("答", usage=1495))
+    summaries.script(reply("摘要"))
+    agent = make_agent(compression_prepare=True)
+    ctx = replace(CTX, mode=mode)
+    result = await agent.run_turn(ctx, "问题", RecordingSink(), asyncio.Event())
+    assert result.status == "ok"
+    await agent.when_models_idle()
+    assert summaries.requests == []
+
+
+async def test_runtime_close_cancels_preparation(setup, home, monkeypatch):
+    from pion_agent.cli.main import build_runtime
+
+    server, _, _, make_agent = setup
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def summarize(*args):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr("pion_agent.agent.summarize", summarize)
+    server.script(answer("答", usage=1495))
+    runtime = build_runtime(home, with_model=False)
+    runtime.agent = make_agent(compression_prepare=True)
+    try:
+        await turn(runtime.agent, "问题")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(runtime.aclose(), timeout=1)
+        assert cancelled.is_set()
+    finally:
+        runtime.store.close()
+
+
+async def test_preparation_is_not_rebuilt_when_predicted_cut_moves(setup):
+    server, summaries, store, make_agent = setup
+    # 第一轮的预备切点是消息 1。第二轮低于实际压缩阈值，
+    # 但大回复把预计切点推进到消息 3。
+    server.script(answer("答", usage=1350), answer("大" * 1200, usage=1350))
+    summaries.script(reply("第一次预备"), reply("第二次预备"))
+    agent = make_agent(compression_prepare=True)
+    await turn(agent, "第一问")
+    await agent.when_models_idle()
+    await turn(agent, "第二问")
+    await agent.when_models_idle()
+    assert checkpoint(store) is None
+    assert len(summaries.requests) == 1
