@@ -22,7 +22,7 @@ INSTALL_SH = Path(__file__).resolve().parent.parent / "install.sh"
 # macOS 上 /bin/bash 是 3.2，测试要在它下面跑。
 BASH = "/bin/bash" if os.path.exists("/bin/bash") else (shutil.which("bash") or "bash")
 REPO = "file:///fake/repo.git"
-TOOLS = ("mkdir", "ln", "readlink", "env", "sh", "cp", "chmod", "cat", "rm", "ls", "mktemp", "sed", "tail", "date", "sleep")
+TOOLS = ("mkdir", "ln", "readlink", "env", "sh", "cp", "chmod", "cat", "rm", "ls", "mktemp", "sed", "grep", "tail", "date", "sleep")
 
 UV_STUB = """#!/bin/bash
 echo "$0 $*" >> "$PION_TEST_LOG"
@@ -408,7 +408,7 @@ def test_upgrade_restores_missing_link(e):
     assert e.lines() == [f"{e.root}/venv/bin/pion-agent update --yes"]
     link = e.home / ".local" / "bin" / "pion-agent"
     assert os.readlink(link) == f"{e.root}/venv/bin/pion-agent"
-    assert "is not in PATH" in r.stdout
+    assert "is configured for new shell sessions" in r.stdout
 
 
 def test_upgrade_failure_still_links(e):
@@ -445,18 +445,50 @@ def test_existing_link_not_overwritten(e):
     assert "was left in place" in out(r)
 
 
-def test_path_hint_when_bindir_not_on_path(e):
-    r = e.install(SHELL="/bin/zsh")
-    assert 'export PATH="$HOME/.local/bin:$PATH"' in out(r)
-    assert "~/.zshrc" in out(r)
-    r = e.call('path_hint "$HOME/.local/bin"', SHELL="/usr/bin/fish")
-    assert "fish_add_path ~/.local/bin" in out(r)
-
-
-def test_no_path_hint_when_bindir_on_path(e):
-    r = e.install(PATH=f"{e.home}/.local/bin:{e.env['PATH']}")
+@pytest.mark.parametrize(
+    ("shell", "config", "snippet"),
+    [
+        ("zsh", ".zshrc", 'export PATH="$HOME/.local/bin'),
+        ("fish", ".config/fish/conf.d/pion-agent-path.fish", "fish_add_path --global --path"),
+    ],
+)
+def test_configures_shell_path(e, shell, config, snippet):
+    r = e.install(SHELL=f"/bin/{shell}")
     assert r.returncode == 0, out(r)
-    assert "export PATH" not in out(r)
+    assert snippet in (e.home / config).read_text()
+
+
+def test_bash_path_survives_reinstall_and_early_return(e):
+    bashrc = e.home / ".bashrc"
+    profile = e.home / ".bash_profile"
+    original = '[ -z "$PS1" ] && return\n# existing configuration\n'
+    bashrc.write_text(original)
+    profile.write_text("# existing login configuration\n")
+    bashrc.chmod(0o640)
+    r = e.install(SHELL="/bin/bash", PATH=f"{e.home}/.local/bin:{e.env['PATH']}")
+    assert r.returncode == 0, out(r)
+    configured = bashrc.read_text(), profile.read_text()
+    assert configured[0].endswith(original)
+    assert configured[1].startswith("# existing login configuration\n")
+    assert stat.S_IMODE(bashrc.stat().st_mode) == 0o640
+
+    r = e.install(SHELL="/bin/bash")
+    assert r.returncode == 0, out(r)
+    assert (bashrc.read_text(), profile.read_text()) == configured
+
+    # Model sshd's non-interactive bashrc load explicitly, so the test
+    # also works on Bash builds that disable the remote-shell heuristic.
+    for startup in ('. "$HOME/.bashrc"', '. "$HOME/.bash_profile"'):
+        r = subprocess.run(
+            [BASH, "-c", f'{startup}; {startup}; command -v pion-agent; printf "%s\\n" "$PATH"'],
+            env={**e.env, "SSH_CLIENT": "127.0.0.1 1234 22"},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        command, path = r.stdout.splitlines()
+        assert command == str(e.home / ".local/bin/pion-agent")
+        assert path.split(":").count(str(e.home / ".local/bin")) == 1
 
 
 def test_no_setup_without_tty(e):
@@ -486,22 +518,21 @@ def test_runs_setup_with_tty(e):
     assert "Configuration is still pending" not in out(r)
 
 
-def test_setup_failure_keeps_install_and_hints(e):
+def test_setup_failure_keeps_install_and_configures_path(e):
     e.make_tty()
     r = e.install(FAKE_SETUP_RC="130")
     assert r.returncode == 130
     assert (e.root / "venv" / "bin" / "python").exists()
     assert (e.home / ".local" / "bin" / "pion-agent").is_symlink()
     assert "Run pion-agent setup" in out(r)
-    assert r.stdout.rstrip().endswith("export PATH=\"$HOME/.local/bin:$PATH\"    # add to ~/.bashrc")
-    assert r.stdout.count("is not in PATH") == 1
+    assert r.stdout.count("is configured for new shell sessions") == 1
 
 
-def test_path_hint_is_last_output_without_setup(e):
+def test_path_status_is_last_output_without_setup(e):
     r = e.install()
     assert r.returncode == 0, out(r)
-    assert r.stdout.index("Configuration is still pending") < r.stdout.index("is not in PATH")
-    assert r.stdout.count("is not in PATH") == 1
+    assert r.stdout.index("Configuration is still pending") < r.stdout.index("is configured for new shell sessions")
+    assert r.stdout.count("is configured for new shell sessions") == 1
 
 
 def test_install_dir_with_spaces(e):

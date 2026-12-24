@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 import httpx
 
+from pion_agent import __version__
 from pion_agent.agent import Agent
 from pion_agent.approval import ApprovalManager
 from pion_agent.browser import BrowserManager
@@ -362,6 +363,7 @@ class _Parser(argparse.ArgumentParser):
 def build_parser(*, out: TextIO | None = None, lang: Lang = "zh") -> argparse.ArgumentParser:
     parser = _Parser(prog="pion-agent", description=t(lang, "cli.description"), out=out, lang=lang)
     parser.add_argument("--profile", metavar=t(lang, "cli.profile_name"), help=t(lang, "cli.profile_help"))
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", title=t(lang, "cli.subcommands"))
     for module in (
         chat_cmd, pairing_cmd, owner_cmd, model_cmd, setup_cmd, run_cmd, doctor_cmd,
@@ -452,6 +454,10 @@ def _run_admin_command(args, home: Home, out: TextIO) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv == ["--version"]:
+        print(f"pion-agent {__version__}")
+        return 0
     profile_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     profile_parser.add_argument("--profile")
     lang = resolve_language()

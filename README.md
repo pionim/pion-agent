@@ -15,7 +15,7 @@ pion-agent 通过Pion IM、Telegram、飞书/Lark 或本机终端使用你配置
 curl -fsSL https://agent.pion.im/install.sh | bash
 ```
 
-脚本会检查系统和 Git，通过 uv 准备 Python 3.11。缺少 uv 时会将它安装到用户目录。脚本把程序克隆到 `~/.pion-agent/src` 并安装到 `~/.pion-agent/venv`。自检通过后，脚本将命令链接到 `~/.local/bin/pion-agent`，再进入[设置向导](#设置向导)。全程不使用 sudo。`~/.local/bin` 不在 PATH 中时，脚本会提示该加哪一行。
+脚本会检查系统和 Git，通过 uv 准备 Python 3.11。缺少 uv 时会将它安装到用户目录。脚本把程序克隆到 `~/.pion-agent/src` 并安装到 `~/.pion-agent/venv`。自检通过后，脚本将命令链接到 `~/.local/bin/pion-agent`，再进入[设置向导](#设置向导)。全程不使用 sudo。脚本会在支持的用户级 shell 启动文件中配置 `~/.local/bin`，供新会话使用。安装后可在新会话运行 `pion-agent --version` 查看版本。
 
 终端中会显示步骤进度条。重定向输出或使用 `TERM=dumb` 时，每步显示一行纯文本状态。安装提示优先使用有效的 `PION_AGENT_LANG`（`en` 或 `zh`），否则按 `LC_ALL`、`LC_MESSAGES`、`LANG` 的顺序选择语言，以第一个非空值为准。以 `zh` 开头时显示中文，其余情况显示英文。
 

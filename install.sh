@@ -7,7 +7,7 @@
 #   PION_AGENT_REPO         首次 clone 的仓库地址（只影响首次安装）
 #   PION_AGENT_NO_SETUP     非空则安装后不进入 setup 引导
 #
-# 兼容 macOS 自带的 bash 3.2；不使用 sudo，不修改 shell 配置文件。
+# 兼容 macOS 自带的 bash 3.2；不使用 sudo，只配置用户级 PATH。
 
 set -euo pipefail
 
@@ -100,10 +100,10 @@ msg() {
     en:link_existing_target) printf '%s already exists and points to %s. It was left in place. Resolve it yourself or use %s' "$@" ;;
     zh:link_existing) printf '%s 已存在，没有覆盖。请自行处理，或直接使用 %s' "$@" ;;
     en:link_existing) printf '%s already exists and was left in place. Resolve it yourself or use %s' "$@" ;;
-    zh:path_hint) printf '%s 不在 PATH 中。请把下面这行加入你的 shell 配置后重新打开终端：' "$@" ;;
-    en:path_hint) printf '%s is not in PATH. Add the line below to your shell configuration and reopen the terminal:' "$@" ;;
-    zh:shell_comment) printf '写入 ~/%s' "$@" ;;
-    en:shell_comment) printf 'add to ~/%s' "$@" ;;
+    zh:path_configured) printf '%s 已为新 shell 会话加入 PATH。' "$@" ;;
+    en:path_configured) printf '%s is configured for new shell sessions.' "$@" ;;
+    zh:path_failed) printf '无法配置 %s 的 PATH。可直接使用 %s/pion-agent。' "$@" ;;
+    en:path_failed) printf 'Could not configure PATH in %s. Use %s/pion-agent directly.' "$@" ;;
     zh:setup_pending) printf '%s' '安装完成，尚未配置。请运行 pion-agent setup' ;;
     en:setup_pending) printf '%s' 'Installation complete. Configuration is still pending. Run pion-agent setup' ;;
     zh:setup_failed) printf '%s' '安装完成，配置未完成。请运行 pion-agent setup 继续。' ;;
@@ -368,25 +368,74 @@ link_command() {
   run_logged "$(msg link)" ln -s "$target" "$link" || die "$(msg link_failed)"
 }
 
-path_hint() {
-  local bindir="$1"
-  case ":$PATH:" in
-    *":$bindir:"*) return 0 ;;
-  esac
-  printf '%s\n' "$(msg path_hint "$bindir")"
-  case "${SHELL:-}" in
-    */fish|fish)
-      printf '  fish_add_path ~/.local/bin\n'
-      ;;
-    */zsh|zsh)
+write_path_config() {
+  local file="$1" placement="$2" block="$3"
+  local marker='# pion-agent installer PATH'
+  local tmp
+  if [ -e "$file" ]; then
+    [ -f "$file" ] && [ -r "$file" ] && [ -w "$file" ] || return 1
+    if grep -Fxq "$marker" "$file"; then
+      return 0
+    fi
+  fi
+  if [ "$placement" = append ]; then
+    printf '\n%s\n%s\n' "$marker" "$block" >>"$file"
+    return
+  fi
+  tmp="$(mktemp)" || return 1
+  if ! { printf '%s\n%s\n\n' "$marker" "$block" &&
+    { [ ! -e "$file" ] || cat "$file"; }; } >"$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  # Write through existing symlinks and keep the startup file's permissions.
+  local rc=0
+  cat "$tmp" >"$file" || rc=$?
+  rm -f "$tmp"
+  return "$rc"
+}
+
+configure_path() {
+  local bindir="$1" file login placement=append
+  # The startup shell expands these variables when it reads the file.
+  # shellcheck disable=SC2016
+  local block='case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin${PATH:+:$PATH}" ;;
+esac'
+  case "${SHELL##*/}" in
+    fish)
+      file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/pion-agent-path.fish"
       # shellcheck disable=SC2016
-      printf '  export PATH="$HOME/.local/bin:$PATH"    # %s\n' "$(msg shell_comment .zshrc)"
+      block='fish_add_path --global --path "$HOME/.local/bin"'
+      ;;
+    zsh)
+      file="${ZDOTDIR:-$HOME}/.zshrc"
+      ;;
+    bash|'')
+      file="$HOME/.bashrc"
+      placement=prepend
+      # Bash login shells read the first available user profile.
+      for login in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        [ ! -r "$login" ] || break
+      done
+      if ! write_path_config "$login" append "$block"; then
+        warn "$(msg path_failed "$login" "$bindir")"
+      fi
+      ;;
+    sh|dash|ksh)
+      file="$HOME/.profile"
       ;;
     *)
-      # shellcheck disable=SC2016
-      printf '  export PATH="$HOME/.local/bin:$PATH"    # %s\n' "$(msg shell_comment .bashrc)"
+      warn "$(msg path_failed "${SHELL:-shell}" "$bindir")"
+      return 0
       ;;
   esac
+  if mkdir -p "${file%/*}" && write_path_config "$file" "$placement" "$block"; then
+    printf '%s\n' "$(msg path_configured "$bindir")"
+  else
+    warn "$(msg path_failed "$file" "$bindir")"
+  fi
 }
 
 # 引导失败不回滚安装：把 setup 的退出码原样返回。
@@ -446,11 +495,11 @@ main() {
     # 首次安装若在链接前失败，重跑会走到这里；补链接，幂等且不覆盖
     link_command "$venv" "$bindir"
     if [ "$rc" -ne 0 ]; then
-      path_hint "$bindir"
+      configure_path "$bindir"
       fail_with_log "$(msg upgrade_failed)" "$rc"
     fi
     progress_end 'done'
-    path_hint "$bindir"
+    configure_path "$bindir"
     exit 0
   fi
 
@@ -498,8 +547,8 @@ main() {
     rc=$?
     progress_end failed
   fi
-  # 放在最后，避免提示被 setup 的长输出冲掉
-  path_hint "$bindir"
+  # 放在最后，避免 PATH 配置提示被 setup 的长输出冲掉
+  configure_path "$bindir"
   exit "$rc"
 }
 

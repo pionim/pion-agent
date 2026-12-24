@@ -1,3 +1,5 @@
+from importlib.metadata import version
+
 import pytest
 
 from pion_agent.cli.main import main
@@ -16,6 +18,17 @@ def _request(home, user_id="user-1", name="小明", channel="fake"):
     code = Identity(home.pairing_dir).request_code(channel, user_id, name, "chat")
     assert code is not None
     return code
+
+
+def test_version_exits_without_resolving_home(monkeypatch, capsys):
+    def unexpected_home(*args):
+        pytest.fail("version must not resolve the configuration directory")
+
+    monkeypatch.setattr("pion_agent.cli.main.resolve_home", unexpected_home)
+    assert main(["--version"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"pion-agent {version('pion-agent')}\n"
+    assert captured.err == ""
 
 
 def test_no_command_prints_help_and_returns_2(capsys, home):
