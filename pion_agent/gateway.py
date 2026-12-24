@@ -390,7 +390,9 @@ class Gateway:
             delivered[index] = success
         return DeliveryReceipt(tuple(delivered))
 
-    async def send_text(self, channel: str, chat_id: str, text: str) -> bool:
+    async def send_text(
+        self, channel: str, chat_id: str, text: str, *, cancel: asyncio.Event | None = None,
+    ) -> bool:
         adapter = self.channel(channel)
         if adapter is None:
             return False
@@ -400,6 +402,8 @@ class Gateway:
             if filtered is None:
                 return False
             text = filtered
+        if cancel is not None and cancel.is_set():
+            return False
         await adapter.send_text(chat_id, text)
         return True
 

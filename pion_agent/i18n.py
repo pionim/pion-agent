@@ -993,6 +993,10 @@ MESSAGES: dict[str, dict[Lang, str]] = {
     'api.listening': {'en': 'OpenAI-compatible endpoint listening on {host}:{port}', 'zh': 'OpenAI 兼容入口监听地址：{host}:{port}'},
     'channel.receive_unsupported': {'en': 'This channel cannot receive files', 'zh': '这个渠道不支持接收文件'},
     'channel.delivery_failed': {'en': 'Channel delivery failed.', 'zh': '渠道投递失败。'},
+    'channel.delivery_skipped': {
+        'en': 'File delivery did not start before the turn was stopped.',
+        'zh': '回合停止时，此文件尚未开始投递。',
+    },
     'channel.delivery_unconfirmed': {
         'en': 'File delivery could not be confirmed. Check whether it arrived before retrying.',
         'zh': '无法确认文件投递。请先核实是否收到，再决定是否重发。',

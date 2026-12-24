@@ -55,6 +55,7 @@ class ToolContext:
     secrets: dict[str, str] = field(repr=False)
     cancel: asyncio.Event
     services: dict[str, Any] = field(repr=False)
+    delivery_attempted: bool = field(default=False, init=False)
 
     @property
     def redaction_values(self) -> frozenset[str]:

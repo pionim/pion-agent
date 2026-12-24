@@ -1,10 +1,11 @@
 import asyncio
+import json
 import re
 import sqlite3
 from dataclasses import replace
 
 import pytest
-from fakes.model_server import FakeModelServer, hang, reply
+from fakes.model_server import FakeModelServer, hang, reply, tool_calls
 
 from pion_agent.agent import Agent
 from pion_agent.config import Config, ModelInfo, ProviderConfig, ResolvedModel
@@ -14,7 +15,7 @@ from pion_agent.store import Store
 
 
 @pytest.fixture
-async def running(home):
+async def running(home, request):
     from fakes.channel import FakeChannel
 
     from pion_agent.gateway import Gateway
@@ -22,7 +23,16 @@ async def running(home):
     config = Config({}, None, None, language="zh")
     identity = Identity(home.pairing_dir, {"fake": ["allowed"]}, clock=lambda: 1000)
     store = Store(home.state_db)
-    channel = FakeChannel()
+    if getattr(request, "param", False):
+        from pion_agent.channels.delivery import PluginChannel
+
+        class FakePluginChannel(FakeChannel, PluginChannel):
+            async def deliver(self, chat_id, parts):
+                raise AssertionError("Unexpected delivery")
+
+        channel = FakePluginChannel()
+    else:
+        channel = FakeChannel()
     async with FakeModelServer() as server:
         info = ModelInfo()
         provider = ProviderConfig("假服务", server.base_url, "TEST_KEY", {"模型": info})
@@ -541,3 +551,80 @@ async def test_stop_pending_approval_keeps_next_turn_approval(running, monkeypat
     assert ch.closed[0] == (old, "已取消")
     assert ch.closed[1][0] == new
     assert not gateway._pending_prompts
+
+
+@pytest.mark.parametrize(
+    ("running", "mode"), [(True, "batch"), (True, "partial"), (False, "single")],
+    indirect=["running"],
+)
+async def test_stop_preserves_attachment_receipts(running, tmp_path, monkeypatch, mode):
+    from pion_agent.channels.delivery import DeliveryReceipt, PartialDeliveryError
+    from pion_agent.tools.messaging import TOOLS
+    from pion_agent.tools.registry import ToolRegistry
+
+    gateway, ch, identity, server, agent, store = running
+    approve(identity, owner=True)
+    agent._registry = ToolRegistry()
+    agent._registry.register(TOOLS[0])
+    agent._services = {"gateway": gateway}
+    paths = [tmp_path / name for name in ("first.txt", "second.txt")]
+    for path in paths:
+        path.touch()
+    files = list(map(str, paths))
+    entering = asyncio.Event()
+    release = asyncio.Event()
+    sent = []
+
+    async def send_file(chat_id, path, caption):
+        entering.set()
+        await release.wait()
+        sent.append(str(path))
+
+    async def deliver(chat_id, parts):
+        entering.set()
+        await release.wait()
+        if mode == "partial":
+            sent.append(str(parts[0].path))
+            raise PartialDeliveryError(DeliveryReceipt((True, False)))
+        sent.extend(str(part.path) for part in parts)
+        return DeliveryReceipt((True, True))
+
+    if mode == "single":
+        monkeypatch.setattr(ch, "send_file", send_file)
+    else:
+        monkeypatch.setattr(ch, "deliver", deliver, raising=False)
+
+    arguments = json.dumps({"files": files})
+    server.script(tool_calls(("send_message", arguments), ("send_message", arguments)))
+    await ch.inject("发送附件")
+    try:
+        await asyncio.wait_for(entering.wait(), 3)
+        await ch.inject("/stop")
+    finally:
+        release.set()
+    await idle(gateway)
+    session = store.current_session("fake:dm:c1")
+    history = store.messages(session.id)
+    receipt, skipped = (message for message in history if message["role"] == "tool")
+    assert json.loads(skipped["content"]) == {"error": "interrupted"}
+    result = json.loads(receipt["content"])
+    expected = files if mode == "batch" else files[:1]
+    assert result["sent"] == expected
+    assert [item["path"] for item in result["errors"]] == files[len(expected):]
+    if mode == "single":
+        assert "尚未开始投递" in result["errors"][0]["error"]
+    assert "已中断" in history[-1]["content"]
+    assert ch.streams[0].text == ""
+    assert len(server.requests) == 1
+
+    async def follow_up(request, payload):
+        if receipt not in payload["messages"]:
+            return await tool_calls(("send_message", arguments))(request, payload)
+        return await reply("已查看投递回执")(request, payload)
+
+    server.script(follow_up)
+    await ch.inject("刚刚发送了哪些文件？")
+    await idle(gateway)
+    assert receipt in server.requests[1]["messages"]
+    assert sent == expected
+    assert ch.streams[-1].text == "已查看投递回执"

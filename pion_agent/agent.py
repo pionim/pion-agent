@@ -542,9 +542,15 @@ class Agent:
                         )
                     result["content"] = content
                 elif not tool_ctx.cancel.is_set():
-                    content = await registry.dispatch(name, arguments, tool_ctx, allowed)
+                    call_ctx = replace(tool_ctx)
+                    content = await registry.dispatch(name, arguments, call_ctx, allowed)
+                    # 保留已经尝试投递的回执，停止边界仍由整轮写入。
+                    if call_ctx.delivery_attempted:
+                        result["content"] = content
+                        if tool_ctx.cancel.is_set():
+                            return
                     # 看板汇报工具在返回结果前会主动结束本轮。
-                    if tool_ctx.turn.mode == "kanban" or not tool_ctx.cancel.is_set():
+                    elif tool_ctx.turn.mode == "kanban" or not tool_ctx.cancel.is_set():
                         result["content"] = content
             if on_result is not None:
                 await on_result(call["id"], result["content"])

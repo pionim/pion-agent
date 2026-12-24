@@ -15,6 +15,9 @@ _logger = logging.getLogger(__name__)
 
 
 async def _send_message(args: dict, ctx: ToolContext) -> dict:
+    if ctx.cancel.is_set():
+        return {"error": "interrupted"}
+    lang = resolve_language(ctx.config.language)
     text = args.get("text", "")
     files = args.get("files", [])
     if not isinstance(text, str):
@@ -39,10 +42,17 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
         send_text = getattr(gateway, "send_text", None)
         if send_text is None:
             send_text = partial(Gateway.send_text, gateway)
-        if not await send_text(ctx.turn.channel, chat_id, text):
+        options = {"cancel": ctx.cancel} if isinstance(gateway, Gateway) else {}
+        if not await send_text(ctx.turn.channel, chat_id, text, **options):
             return {"error": "消息已被钩子丢弃。"}
+        ctx.delivery_attempted = True
+        if ctx.cancel.is_set():
+            return {"text_sent": True, "sent": [], "errors": []}
     pending = []
     for index, raw_path in enumerate(files):
+        if ctx.cancel.is_set():
+            errors.append((index, t(lang, "channel.delivery_skipped")))
+            continue
         try:
             path, risk = resolve_protected_path(raw_path, ctx, grant)
             if risk == "secret":
@@ -60,6 +70,7 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
                     pending.append((index, DeliveryPart(kind, path=path, caption=caption)))
                     continue
                 method = channel.send_image if kind == "image" else channel.send_file
+                ctx.delivery_attempted = True
                 await method(chat_id, path, caption)
                 sent.append(raw_path)
                 continue
@@ -68,7 +79,8 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
         except Exception:  # noqa: BLE001 — 单项发送失败时继续处理后续文件。
             error = "无法读取或发送文件。"
         errors.append((index, error))
-    if pending:
+    if pending and not ctx.cancel.is_set():
+        ctx.delivery_attempted = True
         parts = tuple(part for _, part in pending)
         try:
             receipt = await Gateway.deliver(gateway, ctx.turn.channel, chat_id, parts)
@@ -81,7 +93,7 @@ async def _send_message(args: dict, ctx: ToolContext) -> dict:
             if success:
                 sent.append(files[index])
             else:
-                errors.append((index, t(resolve_language(ctx.config.language), "channel.delivery_unconfirmed")))
+                errors.append((index, t(lang, "channel.delivery_unconfirmed")))
     return {"sent": sent, "errors": [
         {"path": files[index], "error": error} for index, error in sorted(errors)
     ]}
