@@ -1161,8 +1161,13 @@ MESSAGES: dict[str, dict[Lang, str]] = {
         "zh": 'OpenAI 兼容入口端口必须是 0 至 65535 之间的整数',
     },
     "setup.api_key_hint": {
-        "en": 'Run pion-agent api-keys create <name> to create an access key.',
-        "zh": '请运行 pion-agent api-keys create <名字> 创建访问密钥。',
+        "en": 'Run pion-agent api-keys create <name> to create an access key.\n'
+              'The endpoint only accepts connections from this machine. To allow other hosts, set '
+              'channels.api.host in config.yaml (for example 0.0.0.0) and restart the gateway. '
+              'HTTP is unencrypted, so restrict network access or put a TLS proxy in front.',
+        "zh": '请运行 pion-agent api-keys create <名字> 创建访问密钥。\n'
+              '入口目前只接受本机连接。要让其他主机访问，请在 config.yaml 里把 channels.api.host '
+              '改为实际监听地址（例如 0.0.0.0）并重启网关。HTTP 不加密，应限制网络访问或在前面放 TLS 代理。',
     },
     "setup.service_confirm": {
         "en": 'Install as a background service that starts automatically?',
@@ -1393,7 +1398,8 @@ _ERROR_MESSAGES = {
 }
 
 _ERROR_PATTERNS = (
-    (r'请求不支持 (.+)。', r'The request does not support \1.'),
+    (r'(tools|functions) 必须是有效的工具声明数组。', r'\1 must be an array of valid tool declarations.'),
+    (r'(tool_choice|function_call) 只能是 auto 或 none。', r'\1 must be auto or none.'),
     ('Pion IM渠道已启用，但 \\.env 里缺少 (.+)，请运行 pion-agent setup', 'Pion IM is enabled but \\1 is missing from .env. Run pion-agent setup.'),
     ('profile 不存在或不是实际目录：(.+)', 'Profile not found or not a directory: \\1.'),
     ('profile 已存在：(.+)', 'Profile already exists: \\1.'),

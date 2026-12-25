@@ -93,12 +93,32 @@ def _input(content: object, max_image_bytes: int) -> tuple[str, list[tuple[str, 
     return "".join(texts), images
 
 
+def _declares_tool(tool: object) -> bool:
+    if not isinstance(tool, dict) or tool.get("type") not in ("function", "custom"):
+        return False
+    return _named(tool.get(tool["type"]))
+
+
+def _named(spec: object) -> bool:
+    return isinstance(spec, dict) and isinstance(spec.get("name"), str) and bool(spec["name"])
+
+
+def _check_client_tools(body: dict) -> None:
+    """接受调用方的工具声明但不使用：工具只在服务端执行，响应里不会有 tool_calls。"""
+    for field, valid in (("tools", _declares_tool), ("functions", _named)):
+        declared = body.get(field)
+        if declared is not None and not (isinstance(declared, list) and all(map(valid, declared))):
+            raise _BadRequest(f"{field} 必须是有效的工具声明数组。")
+    for field in ("tool_choice", "function_call"):
+        # 其余取值要求模型必须调用调用方的工具，入口做不到。
+        if body.get(field) not in (None, "auto", "none"):
+            raise _BadRequest(f"{field} 只能是 auto 或 none。")
+
+
 def _parse(body: object, header: str | None, max_image_bytes: int):
     if not isinstance(body, dict):
         raise _BadRequest("JSON 请求体必须是对象。")
-    for field in ("tools", "functions"):
-        if field in body:
-            raise _BadRequest(f"请求不支持 {field}。")
+    _check_client_tools(body)
     if type(body.get("n", 1)) is not int or body.get("n", 1) != 1:
         raise _BadRequest("n 必须为 1。")
     messages = body.get("messages")

@@ -476,6 +476,7 @@ async def test_setup_can_enable_api_entry(home, model, enable):
         assert io.output[-2] == "下一步运行 pion-agent run。"
     assert not any("监听地址" in prompt for prompt, _, _ in io.prompts)
     assert ("api-keys create" in "\n".join(io.output)) is enable
+    assert ("channels.api.host" in "\n".join(io.output)) is enable
     assert not home.api_keys_file.exists()
 
 

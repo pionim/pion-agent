@@ -13,8 +13,12 @@ ASCII 字母、数字、点、下划线或连字符。缺省取 system 消息的
 换行连接，再加换行和第一条 user 消息的文字，取 SHA-256 的前 16 位。
 响应回传 X-Pion-Session，渠道对话标识为 <密钥 ID>:<会话>。
 
-无效 JSON、messages 为空、末条非 user、tools、functions、n 大于 1、
-无效或超限图片、无效会话头均返回 400，使用中文错误说明。请求体上限
+tools 与 functions 只校验形状，不交给模型：工具只在服务端执行，响应里
+不会有 tool_calls。
+
+无效 JSON、messages 为空、末条非 user、工具声明形状不对、tool_choice
+或 function_call 不是 auto/none、n 大于 1、无效或超限图片、无效会话头
+均返回 400，使用中文错误说明。请求体上限
 为图片大小上限的 1.5 倍。每会话最多接纳 8 个未完成请求，入口总计
 最多 64 个，超限返回 429。响应不带 CORS 头。
 
@@ -26,7 +30,8 @@ stop，随后发 data: [DONE]。tool_progress 启用时插入带换行的
 文字发出。网关的整条文字回复同样可经两种模式返回。断开会中断正在
 回答的轮次，或移除仍在排队的请求。
 
-入口无按钮，不能提问。护栏批准由网关转交主对话。
+入口无按钮，不能提问。护栏批准由网关转交主对话和已连接的控制台，两者
+都没有时立即拒绝。
 """
 
 from pion_agent.apikeys import ApiKeyStore

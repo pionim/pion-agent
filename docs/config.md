@@ -89,6 +89,8 @@
 | `channels.api.model_name` | 字符串 | pion-agent | API 公布的模型名 |
 | `channels.api.tool_progress` | 布尔 | true | 在流式响应中发送工具进度 |
 
+`channels.api.host` 缺省只接受本机连接。改为非回环地址（如 `0.0.0.0`）并重启网关后其他主机才能访问，请求仍需访问密钥；HTTP 不加密，应限制网络访问或使用 TLS 代理。详见 README 的“OpenAI 兼容入口”。
+
 非流式响应的 `usage` 累加本次请求中模型服务返回的对话用量（含工具循环和上下文压缩），流式请求设置 `stream_options.include_usage: true` 后会在 `[DONE]` 前收到一个 `choices` 为空的用量块。
 
 ## 工具与媒体

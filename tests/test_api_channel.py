@@ -93,6 +93,31 @@ async def test_stream_completion_chunks(running_api):
                for event in events[:-1])
 
 
+async def test_coding_client_multi_turn_stream_keeps_client_tools_out(running_api):
+    client, model, *_ = running_api
+    model.script(reply("第一答"), reply("第二答"))
+    declared = [{"type": "function", "function": {
+        "name": name, "description": "客户端本地工具", "parameters": {"type": "object"}, "strict": False,
+    }} for name in ("read", "bash", "edit", "write")]
+    history = [{"role": "system", "content": "客户端系统提示"}]
+    for question, answer in (("第一问", "第一答"), ("第二问", "第二答")):
+        history.append({"role": "user", "content": [{"type": "text", "text": question}]})
+        response = await client.post("chat/completions", json={
+            "model": "pion-agent", "messages": history, "tools": declared, "stream": True,
+            "stream_options": {"include_usage": True}, "store": False,
+            "max_completion_tokens": 16384,
+        })
+        events = sse_events(response)
+        assert stream_text(events[:-2] + events[-1:]) == answer
+        assert events[-3]["choices"][0]["finish_reason"] == "stop"
+        assert all("tool_calls" not in choice["delta"]
+                   for event in events[:-1] for choice in event["choices"])
+        history.append({"role": "assistant", "content": answer})
+    sent = model.requests[-1]
+    assert "客户端本地工具" not in json.dumps(sent, ensure_ascii=False)
+    assert [m["content"] for m in sent["messages"] if m["role"] == "assistant"] == ["第一答"]
+
+
 @pytest.mark.parametrize("stream", [False, True])
 async def test_usage_sums_tool_loop_calls(running_api, stream):
     client, model, *_ = running_api

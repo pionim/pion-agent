@@ -140,8 +140,17 @@ async def test_bad_requests(server):
     for field, body, headers in (
         ("messages", messages(), {}),
         ("user", {"messages": [{"role": "assistant", "content": "错误角色"}]}, {}),
-        ("tools", dict(messages("问题"), tools=[]), {}),
-        ("functions", dict(messages("问题"), functions=[]), {}),
+        ("tools", dict(messages("问题"), tools={}), {}),
+        ("tools", dict(messages("问题"), tools=["read"]), {}),
+        ("tools", dict(messages("问题"), tools=[{"type": "function"}]), {}),
+        ("tools", dict(messages("问题"), tools=[{"type": "function", "function": {"name": ""}}]), {}),
+        ("tools", dict(messages("问题"), tools=[{"type": "other", "other": {"name": "x"}}]), {}),
+        ("functions", dict(messages("问题"), functions=[{}]), {}),
+        ("tool_choice", dict(messages("问题"), tool_choice="required"), {}),
+        ("tool_choice", dict(messages("问题"), tool_choice={"type": "function", "function": {"name": "read"}}), {}),
+        ("function_call", dict(messages("问题"), function_call={"name": "read"}), {}),
+        ("user", {"messages": [{"role": "user", "content": "读文件"},
+                               {"role": "tool", "tool_call_id": "c1", "content": "结果"}]}, {}),
         ("n", dict(messages("问题"), n=2), {}),
         ("image_url", image("https://example.invalid/a.png"), {}),
         ("image_url", image("data:image/png;base64,%%%"), {}),
@@ -156,6 +165,24 @@ async def test_bad_requests(server):
     response = await client.post("chat/completions", content=b" " * 1538, headers=bearer(secret))
     assert response.status_code == 400 and "请求体" in response.json()["error"]["message"]
     assert not handler.received
+
+
+@pytest.mark.parametrize("extra", [
+    {"tools": [{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}]},
+    {"tools": [{"type": "custom", "custom": {"name": "patch"}}], "tool_choice": "auto"},
+    {"tools": [], "tool_choice": "none", "parallel_tool_calls": True},
+    {"tools": None, "tool_choice": None, "functions": None},
+    {"functions": [{"name": "read"}], "function_call": "auto"},
+])
+async def test_client_tool_declarations_are_accepted_but_unused(server, extra):
+    client, _, handler, _, _, secret = server
+    response = await client.post("chat/completions", headers=bearer(secret),
+                                 json=dict(messages("问题"), **extra))
+    assert response.status_code == 200
+    choice, = response.json()["choices"]
+    assert choice["finish_reason"] == "stop"
+    assert choice["message"] == {"role": "assistant", "content": "收到"}
+    assert [message.text for message in handler.received] == ["问题"]
 
 
 async def test_request_body_size_boundary(server):
