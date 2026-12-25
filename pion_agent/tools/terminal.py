@@ -2,9 +2,11 @@ import asyncio
 import codecs
 import contextlib
 import json
+import logging
 import os
 import re
 import signal
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -16,6 +18,8 @@ from pion_agent.config import (
     secret_environment_names,
 )
 from pion_agent.tools.registry import MAX_RESULT_CHARS, Tool, ToolContext
+
+logger = logging.getLogger(__name__)
 
 _BUFFER_BYTES = 2 * 1024 * 1024
 _HEAD_CHARS = 20_000
@@ -163,11 +167,41 @@ def _preview(text: str) -> str:
     return _truncate(text, text, len(text))
 
 
+def _signal_group_members(pgid: int, sig: int) -> bool:
+    # macOS 对只剩僵尸进程的组返回 EPERM，即使调用者拥有这些进程。
+    listing = subprocess.check_output(
+        ["/bin/ps", "-A", "-o", "pid=,pgid=,stat="], text=True, errors="replace",
+    )
+    active = False
+    denied = None
+    for line in listing.splitlines():
+        pid, group, status = line.split()
+        if int(group) != pgid or status.startswith("Z"):
+            continue
+        member = int(pid)
+        try:
+            if os.getpgid(member) != pgid:
+                continue
+            os.kill(member, sig)
+        except ProcessLookupError:
+            continue
+        except PermissionError as exc:
+            if sig:
+                logger.warning("无法向进程组 %d 的进程 %d 发送信号 %d", pgid, member, sig)
+                denied = exc
+        active = True
+    if denied is not None:
+        raise denied
+    return active
+
+
 def _signal_group(pid: int, sig: int) -> bool:
     try:
         os.killpg(pid, sig)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return _signal_group_members(pid, sig)
     return True
 
 

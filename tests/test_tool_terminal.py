@@ -2,6 +2,10 @@ import asyncio
 import json
 import os
 import shlex
+import signal
+import subprocess
+import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,7 +16,7 @@ from pion_agent.approval import Risk
 from pion_agent.config import ProviderConfig, WebSearchConfig, load_config
 from pion_agent.identity import Role
 from pion_agent.tools.registry import ToolContext, ToolRegistry
-from pion_agent.tools.terminal import TOOLS, ProcessTable
+from pion_agent.tools.terminal import TOOLS, ProcessTable, _signal_group
 
 
 class Approvals:
@@ -242,9 +246,38 @@ async def test_unknown_session_id(terminal):
         assert "error" in await manage(action, session_id="deadbeef")
 
 
-async def test_shutdown_kills_background_processes(terminal):
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin zombie group semantics")
+def test_signal_group_with_unreaped_zombie():
+    with subprocess.Popen(["/usr/bin/true"], start_new_session=True) as child:
+        # 只用 ps 观察、不回收子进程，组里就只剩一个僵尸进程。
+        deadline = time.monotonic() + 5
+        while not subprocess.run(
+            ["/bin/ps", "-o", "stat=", "-p", str(child.pid)],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip().startswith("Z"):
+            assert time.monotonic() < deadline, "子进程没有进入僵尸状态"
+            time.sleep(0.01)
+        with pytest.raises(PermissionError):
+            os.killpg(child.pid, signal.SIGTERM)
+        assert not _signal_group(child.pid, signal.SIGTERM)
+        assert not _signal_group(child.pid, 0)
+
+
+@pytest.mark.parametrize("deny_group_signal", [False, True])
+async def test_shutdown_kills_background_processes(terminal, monkeypatch, deny_group_signal):
     ctx, run, _ = terminal
     started = [await run("exec sleep 30", background=True) for _ in range(2)]
+    if deny_group_signal:
+        killpg = os.killpg
+        groups = {process["pid"] for process in started}
+
+        def deny_target_groups(pid, sig):
+            if pid in groups:
+                raise PermissionError
+            killpg(pid, sig)
+
+        monkeypatch.setattr(os, "killpg", deny_target_groups)
+
     await ctx.services["processes"].shutdown()
     for process in started:
         assert_gone(process["pid"])
